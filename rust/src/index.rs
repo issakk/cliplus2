@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn hits_light_up_only_where_the_term_was_looking() {
         let mut index = Index::default();
-        index.insert(sourced("a", "local", 3_000, "text", "Hello hello world", "chrome.exe", "Inbox"));
+        index.insert(sourced("a", "local", 3_000, "text", "Hello hello world", "notepad.exe", "Inbox"));
         index.insert(sourced("b", "local", 2_000, "text", "a browser", "paint.exe", "chrome.exe — untitled"));
         index.insert(sourced("c", "local", 1_000, "image", "", "snipping.exe", "截图"));
 
