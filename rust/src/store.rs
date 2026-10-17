@@ -241,6 +241,8 @@ impl Store {
             queue: Mutex::new(Vec::new()),
             signal: Condvar::new(),
             loaded: Mutex::new(HashMap::new()),
+            unreadable: Mutex::new(HashMap::new()),
+            last_scan: AtomicI64::new(0),
             own_root,
         };
 
