@@ -265,6 +265,12 @@ const COLOR_TEXT: u32 = 0x00E6_E6E6;
 const COLOR_META: u32 = 0x008C_8C8C;
 const COLOR_PIN: u32 = 0x004A_A2D2;
 
+/// The search hits. An amber block with dark text, rather than a colour on the text
+/// alone: a hit has to read the same on a plain row, on a selected one and on a pinned
+/// one, and this is the one pair that survives all three backgrounds.
+const COLOR_HIT_BG: u32 = 0x007A_D6FA;
+const COLOR_HIT_TEXT: u32 = 0x001E_1E1E;
+
 /// Thumbnails decode into this box edge; the row scales whatever it gets.
 const THUMB_PX: usize = 96;
 /// The image square in a row: the row height minus this much on each side,
@@ -393,6 +399,7 @@ struct Popup {
     brush_input: HBRUSH,
     brush_selected: HBRUSH,
     brush_meta: HBRUSH,
+    brush_hit: HBRUSH,
 }
 
 static POPUP: OnceLock<Popup> = OnceLock::new();
@@ -536,6 +543,7 @@ pub fn create(store: Arc<Store>) -> bool {
         brush_input: unsafe { win::CreateSolidBrush(COLOR_INPUT_BG) },
         brush_selected: unsafe { win::CreateSolidBrush(COLOR_SELECTED) },
         brush_meta: unsafe { win::CreateSolidBrush(COLOR_META) },
+        brush_hit: unsafe { win::CreateSolidBrush(COLOR_HIT_BG) },
     };
 
     if POPUP.set(state).is_err() {
@@ -1205,6 +1213,10 @@ fn hydrate(action: HydrateAction, rows: &[usize], stems: Vec<String>) {
         for row in rows {
             if let Some(summary) = items.get_mut(*row) {
                 summary.preview = LOADING_HINT.to_string();
+                // The offsets were into the old preview, and the hint is another
+                // string: a hit painted onto it would light up letters nobody
+                // searched for.
+                summary.preview_hits.clear();
             }
         }
     }
@@ -2345,6 +2357,10 @@ fn draw_item(lparam: LPARAM) {
         win::SetTextColor(dc, COLOR_TEXT);
         let text = win::wide(&summary.preview);
         win::DrawTextW(dc, text.as_ptr(), -1, &mut preview, text_flags());
+        // The search box's hits, painted over the line that is already there. The
+        // block covers the glyphs behind it, and the run drawn on top is the same
+        // text again — in the block's own colour.
+        paint_hits(dc, preview, &summary.preview, &summary.preview_hits, p.brush_hit);
 
         let mut meta = win::RECT {
             left,
@@ -2357,9 +2373,102 @@ fn draw_item(lparam: LPARAM) {
         win::SetTextColor(dc, COLOR_META);
         let text = win::wide(&summary.meta);
         win::DrawTextW(dc, text.as_ptr(), -1, &mut meta, text_flags());
+        paint_hits(dc, meta, &summary.meta, &summary.meta_hits, p.brush_hit);
 
         win::SelectObject(dc, previous);
     }
+}
+
+/// Paints the search hits over a line that has already been drawn: a block behind
+/// each match, and the match drawn again in the block's colour.
+///
+/// The line went in with `DT_END_ELLIPSIS`, so it may have been cut short. Every hit
+/// is measured with `GetTextExtentPoint32W` — the call GDI laid the line out with —
+/// and one that starts past what fits is left out, so a highlight can never land on
+/// the ellipsis or outside the row.
+fn paint_hits(dc: win::HDC, line: win::RECT, text: &str, hits: &[(usize, usize)], brush: HBRUSH) {
+    if hits.is_empty() {
+        return;
+    }
+
+    let wide = win::wide(text);
+    let units = wide.len() as i32 - 1;
+
+    let mut ellipsis = win::SIZE::default();
+    unsafe {
+        let dots = win::wide("…");
+        win::GetTextExtentPoint32W(dc, dots.as_ptr(), 1, &mut ellipsis);
+    }
+
+    let available = (line.right - line.left).max(0);
+    // A line that does not fit keeps room for the ellipsis first, so a hit reaching
+    // into that room is one the line never drew.
+    let limit = if measure_prefix(dc, &wide, units) > available {
+        (available - ellipsis.cx).max(0)
+    } else {
+        available
+    };
+
+    let previous = unsafe { win::SetTextColor(dc, COLOR_HIT_TEXT) };
+
+    for &(start, end) in hits {
+        // The matcher walks bytes but only ever matches whole characters, and these
+        // two refuse to assume it: a row repainting itself is no place to panic.
+        let (Some(from), Some(to)) = (utf16_units(text, start), utf16_units(text, end)) else {
+            continue;
+        };
+
+        let left = measure_prefix(dc, &wide, from);
+        let right = measure_prefix(dc, &wide, to);
+
+        if from >= to || left >= limit || right <= left {
+            continue;
+        }
+
+        let mut block = line;
+        block.left = line.left + left;
+        block.right = line.left + right.min(limit);
+
+        unsafe {
+            win::FillRect(dc, &block, brush);
+            win::DrawTextW(
+                dc,
+                wide[from as usize..].as_ptr(),
+                to - from,
+                &mut block,
+                hit_text_flags(),
+            );
+        }
+    }
+
+    unsafe { win::SetTextColor(dc, previous) };
+}
+
+/// How wide the first `count` UTF-16 units of `wide` are in the font selected into
+/// `dc`. `wide` still carries its terminator, which `count` leaves out.
+fn measure_prefix(dc: win::HDC, wide: &[u16], count: i32) -> i32 {
+    if count <= 0 {
+        return 0;
+    }
+
+    let mut size = win::SIZE::default();
+    unsafe {
+        win::GetTextExtentPoint32W(dc, wide.as_ptr(), count, &mut size);
+    }
+
+    size.cx
+}
+
+/// The first `byte` bytes of `text`, counted the way the measuring and drawing calls
+/// count: in UTF-16 units. `None` when that byte is not a character boundary.
+fn utf16_units(text: &str, byte: usize) -> Option<i32> {
+    Some(text.get(..byte)?.encode_utf16().count() as i32)
+}
+
+/// The line's own flags without the ellipsis: this run is drawn inside its own block,
+/// and an ellipsis here would cut the match off at the block's edge.
+fn hit_text_flags() -> u32 {
+    win::DT_LEFT | win::DT_SINGLELINE | win::DT_VCENTER | win::DT_NOPREFIX
 }
 
 /// Draws the row's thumbnail into `square`: the decoded bitmap fitted and

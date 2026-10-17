@@ -53,6 +53,12 @@ pub struct ClipSummary {
     pub has_blob: bool,
     /// 文本/图片/文件:图片行要走缩略图管线,其余行保持纯文本渲染。
     pub kind: ClipKind,
+    /// Byte ranges of what the search box matched, into `preview`: sorted, merged,
+    /// and empty during a plain browse. The row paints a block behind each one.
+    pub preview_hits: Vec<(usize, usize)>,
+    /// The same for `meta`. Only a part whose field a term was allowed to read ever
+    /// lights up, so a highlight never claims a match the search did not make.
+    pub meta_hits: Vec<(usize, usize)>,
 }
 
 impl ClipItem {
@@ -105,7 +111,11 @@ impl ClipItem {
         hidden_path_for(&self.db_path, &self.stem)
     }
 
-    pub fn summary(&self) -> ClipSummary {
+    pub fn summary(
+        &self,
+        preview_hits: Vec<(usize, usize)>,
+        meta_hits: Vec<(usize, usize)>,
+    ) -> ClipSummary {
         ClipSummary {
             stem: self.stem.clone(),
             preview: self.preview.clone(),
@@ -113,6 +123,8 @@ impl ClipItem {
             pinned: self.pinned,
             has_blob: self.has_blob,
             kind: self.kind,
+            preview_hits,
+            meta_hits,
         }
     }
 }
@@ -539,20 +551,29 @@ impl Index {
             }
 
             // Empty terms match everything; skipping the call keeps the plain
-            // browse path free of a per-row round trip through the parser.
-            if !terms.is_empty() && !matches(item, &terms, chips) {
-                continue;
-            }
+            // browse path free of a per-row round trip through the parser. That
+            // path also paints plain: no search box, nothing lit up.
+            let (preview_hits, meta_hits) = if terms.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                if !matches(item, &terms, chips) {
+                    continue;
+                }
+                // What the row has to light up, worked out here, where the fields
+                // still stand apart: the painter only has the composed line, and a
+                // word in it does not say which part it came from.
+                hits_for(item, &terms, chips)
+            };
 
             if item.pinned {
-                pinned.push(item.summary());
+                pinned.push(item.summary(preview_hits, meta_hits));
                 // The pinned half is full and nothing unpinned can come before
                 // it: the answer is complete even though the walk is not.
                 if pinned.len() >= limit {
                     return pinned;
                 }
             } else if pinned.len() + rest.len() < limit {
-                rest.push(item.summary());
+                rest.push(item.summary(preview_hits, meta_hits));
             }
         }
 
@@ -668,26 +689,22 @@ fn matches_term(item: &ClipItem, field: Field, needle: &str, chips: &ChipFilter)
     }
 }
 
-/// ASCII-case-insensitive substring search with no allocation.
+/// The next place `needle` sits in `hay` at or after `from`, if there is one.
 ///
 /// Byte-wise is safe here: UTF-8 continuation bytes all have the high bit set,
 /// so a non-ASCII byte can never compare equal to an ASCII needle byte, and CJK
-/// passes through untouched.
-fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-
-    let hay = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    if needle.len() > hay.len() {
-        return false;
+/// passes through untouched. That is also what lets the caller cut a painted line
+/// at these offsets — a match always covers whole characters. `needle` is already
+/// lowercased, the same way the search terms are.
+fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
     }
 
     let first = needle[0];
     let last_start = hay.len() - needle.len();
 
-    let mut index = 0;
+    let mut index = from;
     while index <= last_start {
         if hay[index].to_ascii_lowercase() == first
             && hay[index..index + needle.len()]
@@ -695,12 +712,108 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
                 .zip(needle)
                 .all(|(a, b)| a.to_ascii_lowercase() == *b)
         {
-            return true;
+            return Some(index);
         }
         index += 1;
     }
 
-    false
+    None
+}
+
+/// ASCII-case-insensitive substring search with no allocation. An empty term
+/// matches everything, which is what a box holding only a space has to do.
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    needle_lower.is_empty() || find_from(haystack.as_bytes(), needle_lower.as_bytes(), 0).is_some()
+}
+
+/// Every place `needle` sits in `haystack`, left to right and non-overlapping.
+fn find_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+
+    let mut out = Vec::new();
+    let mut from = 0;
+
+    while let Some(at) = find_from(hay, needle, from) {
+        out.push((at, at + needle.len()));
+        from = at + needle.len();
+    }
+
+    out
+}
+
+/// Sorted, non-overlapping ranges: two terms can cover the same word, and a word
+/// painted twice would come out looking different from one painted once.
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+
+    out
+}
+
+/// Where `needle` sits inside `part`, as byte ranges into the composed `line`.
+///
+/// A row paints one second line, so a field has to be found back in it to be lit
+/// up. The parts are appended in order and none of them is a substring of the
+/// machine or the timestamp, so the first occurrence is the part's own place.
+fn part_ranges(line: &str, part: &str, needle: &str) -> Vec<(usize, usize)> {
+    if part.is_empty() {
+        return Vec::new();
+    }
+
+    let Some(start) = line.find(part) else {
+        return Vec::new();
+    };
+
+    find_ranges(&line[start..start + part.len()], needle)
+        .into_iter()
+        .map(|(from, to)| (start + from, start + to))
+        .collect()
+}
+
+/// Where the search box's terms land on the two lines a row paints, as byte ranges
+/// into `preview` and `meta`, sorted and merged.
+///
+/// Only the places a term was allowed to look are scanned, and a bare term reaches
+/// the source line only inside the part whose box widened it: a row must never light
+/// up the same word in a window title the search was not reading.
+fn hits_for(
+    item: &ClipItem,
+    terms: &[(Field, String)],
+    chips: &ChipFilter,
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let mut preview: Vec<(usize, usize)> = Vec::new();
+    let mut meta: Vec<(usize, usize)> = Vec::new();
+
+    for (field, needle) in terms {
+        match field {
+            Field::Text => {
+                preview.extend(find_ranges(&item.preview, needle));
+                if chips.in_app {
+                    meta.extend(part_ranges(&item.meta, &item.app, needle));
+                }
+                if chips.in_title {
+                    meta.extend(part_ranges(&item.meta, &item.title, needle));
+                }
+            }
+            Field::When => meta.extend(part_ranges(&item.meta, &item.when, needle)),
+            Field::Machine => meta.extend(part_ranges(&item.meta, &item.who, needle)),
+            Field::App => meta.extend(part_ranges(&item.meta, &item.app, needle)),
+            Field::Title => meta.extend(part_ranges(&item.meta, &item.title, needle)),
+            // The line prints the label (`图片`), not the column (`image`), so the
+            // English spelling of a kind finds its rows without lighting one up.
+            Field::Kind => meta.extend(part_ranges(&item.meta, item.kind.label(), needle)),
+        }
+    }
+
+    (merge_ranges(preview), merge_ranges(meta))
 }
 
 /// What one row shows above the meta line.
@@ -972,6 +1085,73 @@ mod tests {
         // is named `12`, so the term is what the clip has to say — and clip c
         // says `12:30` half-width, which is not the same bytes.
         assert_eq!(hits("12：30"), Vec::<String>::new());
+    }
+
+    /// What a row lights up is the match itself: a bare word on the content line, a
+    /// field term on its own part of the source line, and never the same word in a
+    /// part the search was not reading.
+    #[test]
+    fn hits_light_up_only_where_the_term_was_looking() {
+        let mut index = Index::default();
+        index.insert(sourced("a", "local", 3_000, "text", "Hello hello world", "chrome.exe", "Inbox"));
+        index.insert(sourced("b", "local", 2_000, "text", "a browser", "paint.exe", "chrome.exe — untitled"));
+        index.insert(sourced("c", "local", 1_000, "image", "", "snipping.exe", "截图"));
+
+        let rows = |needle: &str, chips: ChipFilter| {
+            let needle = needle.trim().to_ascii_lowercase();
+            index.query(None, Some(&needle), &chips, 10)
+        };
+        let stems = |rows: &[ClipSummary]| {
+            rows.iter().map(|row| row.stem.clone()).collect::<Vec<_>>()
+        };
+        let lit = |meta: &str, hits: &[(usize, usize)]| {
+            hits.iter().map(|&(from, to)| meta[from..to].to_string()).collect::<Vec<_>>()
+        };
+
+        // Both occurrences on the content line, nothing on the source line: the row is
+        // here because of what it says, not because of where it came from.
+        let found = rows("hello", ChipFilter::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].preview_hits, vec![(0, 5), (6, 11)]);
+        assert!(found[0].meta_hits.is_empty());
+
+        // `app:` reads the application, and lights it up where the line prints it.
+        let found = rows("app:paint", ChipFilter::default());
+        assert_eq!(stems(&found), vec!["b"]);
+        assert!(found[0].preview_hits.is_empty());
+        assert_eq!(lit(&found[0].meta, &found[0].meta_hits), vec!["paint"]);
+
+        // The 应用 box widens a bare word to the application and no further: row b says
+        // "chrome" in its *title*, so while only that box is on the row is not found —
+        // and there is no title left to light up by mistake.
+        assert_eq!(stems(&rows("chrome", ChipFilter::default())), Vec::<String>::new());
+        assert_eq!(
+            stems(&rows("chrome", ChipFilter { in_app: true, ..ChipFilter::default() })),
+            Vec::<String>::new()
+        );
+
+        // The 标题 box is what opens it, and the hit lands inside the title.
+        let found = rows("chrome", ChipFilter { in_title: true, ..ChipFilter::default() });
+        assert_eq!(stems(&found), vec!["b"]);
+        assert!(found[0].preview_hits.is_empty());
+        assert_eq!(lit(&found[0].meta, &found[0].meta_hits), vec!["chrome"]);
+
+        // A kind is printed in Chinese while the column is English: `kind:图片` lights
+        // up the label, `kind:image` finds its rows and lights up nothing.
+        let found = rows("kind:图片", ChipFilter::default());
+        assert_eq!(stems(&found), vec!["c"]);
+        assert_eq!(lit(&found[0].meta, &found[0].meta_hits), vec!["图片"]);
+        assert!(rows("kind:image", ChipFilter::default())[0].meta_hits.is_empty());
+
+        // Two terms can cover the same letters: the row paints one block, not two.
+        let found = rows("hell ello", ChipFilter::default());
+        assert_eq!(found[0].preview_hits, vec![(0, 5), (6, 11)]);
+
+        // A plain browse has nothing to light up.
+        let found = index.query(None, None, &ChipFilter::default(), 10);
+        assert!(found
+            .iter()
+            .all(|row| row.preview_hits.is_empty() && row.meta_hits.is_empty()));
     }
 
     /// A tombstone is how one machine asks another to drop a clip it may not delete
