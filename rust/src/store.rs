@@ -21,10 +21,11 @@
 //!   state, never half a clip. Blobs are written before the row that points
 //!   at them, so a crash leaves an unreferenced blob rather than a broken entry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
@@ -138,6 +139,75 @@ pub struct BinPreview {
     pub scope_line: String,
 }
 
+/// One instance's folder as the disk has it, joined with what the index knows
+/// about the clips in it. Read-only, like everything else in a usage scan.
+pub struct MachineUsage {
+    /// The folder name, which is the id of the machine that writes it.
+    pub machine: String,
+    pub local: bool,
+    pub dbs: usize,
+    pub db_bytes: u64,
+    pub blob_bytes: u64,
+    /// The blob bytes the index accounts for, split the way the cleanup tools are:
+    /// images are what grows without bound, over-long texts are the rest.
+    pub image_bytes: u64,
+    pub text_bytes: u64,
+    /// Tombstones waiting for their owner: another instance asked for these rows
+    /// to go, and only the machine that owns the folder may carry that out.
+    pub tombstones: usize,
+    /// `clips.db-journal` / `-wal` / `-shm` still sitting beside a database, as
+    /// `<month>/<name>`.
+    pub sidecars: Vec<String>,
+    /// Clips the index holds for this instance, tombstones excluded.
+    pub rows: usize,
+    pub newest_clip_ms: Option<i64>,
+    /// Blob files here that no row points at any more.
+    pub orphan_blobs: usize,
+    pub orphan_bytes: u64,
+    /// Rows that point at a blob this folder does not have.
+    pub missing_blobs: usize,
+    /// Databases the last read could not open, as `<month>：<error>`.
+    pub unreadable: Vec<String>,
+}
+
+impl MachineUsage {
+    fn new(machine: &str, local: bool) -> MachineUsage {
+        MachineUsage {
+            machine: machine.to_string(),
+            local,
+            dbs: 0,
+            db_bytes: 0,
+            blob_bytes: 0,
+            image_bytes: 0,
+            text_bytes: 0,
+            tombstones: 0,
+            sidecars: Vec::new(),
+            rows: 0,
+            newest_clip_ms: None,
+            orphan_blobs: 0,
+            orphan_bytes: 0,
+            missing_blobs: 0,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
+/// A read-only view of the whole history folder: what every instance takes up,
+/// and the symptoms of a sync that has quietly stopped working.
+pub struct UsageScan {
+    pub root: PathBuf,
+    /// No sync folder was found, so the history sits in the local fallback and
+    /// nothing in it ever leaves this machine.
+    pub local_only: bool,
+    pub root_exists: bool,
+    /// This machine first, then whoever wrote most recently, then by id.
+    pub machines: Vec<MachineUsage>,
+    pub db_bytes: u64,
+    pub blob_bytes: u64,
+    /// The last time the folder was walked end to end.
+    pub last_scan_ms: Option<i64>,
+}
+
 pub struct Store {
     settings: Settings,
     index: Mutex<Index>,
@@ -146,6 +216,13 @@ pub struct Store {
     /// `(len, mtime)` of every database already read, so the periodic rescan
     /// re-reads what changed instead of every row of every month every minute.
     loaded: Mutex<HashMap<PathBuf, (u64, i64)>>,
+    /// Databases the last read could not open, with the error. A sync client
+    /// halfway through uploading a file is the usual reason, and it is the
+    /// symptom the usage panel has to show — a file that is there but cannot be
+    /// read looks exactly like a working history from the outside.
+    unreadable: Mutex<HashMap<PathBuf, String>>,
+    /// When the folder was last walked end to end (0 = never).
+    last_scan: AtomicI64,
     /// This machine's own folder, lowercased and with a trailing separator.
     own_root: String,
 }
@@ -488,7 +565,11 @@ impl Store {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|path, _| live.contains(path));
-
+        self.unreadable
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|path, _| live.contains(path));
+        self.last_scan.store(crate::settings::now_ms(), Ordering::SeqCst);
         log::info(&format!(
             "rescan: {clips} clip(s) indexed, {pinned_count} pinned, {hidden_count} hidden, {dropped} dropped"
         ));
@@ -628,13 +709,33 @@ impl Store {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(path.to_path_buf(), stamp);
+                self.remember_read(path, None);
 
                 log::info(&format!("{}: {count} clip(s)", path.display()));
             }
-            Err(err) => log::warn(&format!(
-                "{} unreadable, keeping the previous snapshot: {err}",
-                path.display()
-            )),
+            Err(err) => {
+                self.remember_read(path, Some(&err));
+                log::warn(&format!(
+                    "{} unreadable, keeping the previous snapshot: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    /// Records how a database read went. A read that works clears the entry, so
+    /// what the map holds is exactly the set of databases that are on disk and
+    /// cannot be opened right now — the state a sync client leaves a file in
+    /// while it is still uploading it.
+    fn remember_read(&self, path: &Path, error: Option<&str>) {
+        let mut unreadable = self.unreadable.lock().unwrap_or_else(|p| p.into_inner());
+        match error {
+            Some(err) => {
+                unreadable.insert(path.to_path_buf(), err.to_string());
+            }
+            None => {
+                unreadable.remove(path);
+            }
         }
     }
 
@@ -1029,6 +1130,203 @@ impl Store {
         ));
 
         (deleted, tombstoned)
+    }
+
+    // --------------------------------------------------------------------- usage
+
+    /// Walks the history folder and joins it with the index: what each instance
+    /// takes up, and which of the symptoms a broken sync shows are present.
+    ///
+    /// The only slow part is the walk, so the caller runs this on a thread of its
+    /// own. Nothing here writes, nothing opens a database, and no blob is read —
+    /// file sizes come from the directory listing, so a file the sync has not
+    /// downloaded is measured and never pulled down.
+    pub fn scan_usage(&self) -> UsageScan {
+        let root = self.settings.sync_root.clone();
+        let root_exists = root.is_dir();
+
+        let mut machines: BTreeMap<String, MachineUsage> = BTreeMap::new();
+        // Blob path -> (instance, bytes). The index takes the ones it has a row
+        // for; whatever is left in here afterwards is data nothing points at.
+        let mut blobs: HashMap<PathBuf, (String, u64)> = HashMap::new();
+
+        if root_exists {
+            self.walk_usage(&root, "", &mut machines, &mut blobs);
+        }
+
+        {
+            let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            index.for_each_item(|item| {
+                let Some(machine) = machine_of(&root, &item.db_path) else {
+                    return;
+                };
+
+                let local = machine == self.settings.machine_id;
+                let usage = machines
+                    .entry(machine.clone())
+                    .or_insert_with(|| MachineUsage::new(&machine, local));
+
+                let hidden = index.is_hidden(&item.stem);
+
+                // Taking the blob off the map is what makes the leftovers orphans:
+                // a row that points at one accounts for it, tombstoned or not —
+                // those bytes are on their way out, not waste nobody asked for.
+                if item.has_blob && !hidden {
+                    match blobs.remove(&item.blob_path) {
+                        Some((_, size)) => match item.kind {
+                            ClipKind::Image => usage.image_bytes += size,
+                            _ => usage.text_bytes += size,
+                        },
+                        // The row is there and its bytes are not: the sync did not
+                        // bring them, or a cleanup took them and not the row.
+                        None => usage.missing_blobs += 1,
+                    }
+                } else {
+                    blobs.remove(&item.blob_path);
+                }
+
+                if hidden {
+                    return;
+                }
+
+                usage.rows += 1;
+                usage.newest_clip_ms = Some(match usage.newest_clip_ms {
+                    Some(old) => old.max(item.at),
+                    None => item.at,
+                });
+            });
+        }
+
+        for (_, (machine, size)) in &blobs {
+            if let Some(usage) = machines.get_mut(machine) {
+                usage.orphan_blobs += 1;
+                usage.orphan_bytes += *size;
+            }
+        }
+
+        let unreadable = self.unreadable.lock().unwrap_or_else(|p| p.into_inner());
+
+        for (path, error) in unreadable.iter() {
+            let Some(machine) = machine_of(&root, path) else {
+                continue;
+            };
+
+            let month = path
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let local = machine == self.settings.machine_id;
+            let usage = machines
+                .entry(machine.clone())
+                .or_insert_with(|| MachineUsage::new(&machine, local));
+            usage.unreadable.push(format!("{month}：{error}"));
+        }
+
+        drop(unreadable);
+
+        let mut machines: Vec<MachineUsage> = machines.into_values().collect();
+        // This machine first — it is the one whose numbers can be acted on — then
+        // whoever wrote most recently, then by id so the order never wobbles.
+        machines.sort_by(|a, b| {
+            b.local
+                .cmp(&a.local)
+                .then(
+                    b.newest_clip_ms
+                        .unwrap_or(0)
+                        .cmp(&a.newest_clip_ms.unwrap_or(0)),
+                )
+                .then(a.machine.cmp(&b.machine))
+        });
+
+        let last_scan = self.last_scan.load(Ordering::SeqCst);
+
+        UsageScan {
+            root,
+            local_only: self.settings.sync_root_local_only,
+            root_exists,
+            db_bytes: machines.iter().map(|m| m.db_bytes).sum(),
+            blob_bytes: machines.iter().map(|m| m.blob_bytes).sum(),
+            last_scan_ms: (last_scan > 0).then_some(last_scan),
+            machines,
+        }
+    }
+
+    /// Tally one folder of the history per instance. `machine` is the top-level
+    /// folder under the root the walk is inside of, empty until it descends into
+    /// one: only that first folder names an instance, the month folders below it
+    /// just belong to it.
+    fn walk_usage(
+        &self,
+        directory: &Path,
+        machine: &str,
+        machines: &mut BTreeMap<String, MachineUsage>,
+        blobs: &mut HashMap<PathBuf, (String, u64)>,
+    ) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+
+            if file_type.is_dir() {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let nested = if machine.is_empty() {
+                    name.to_string()
+                } else {
+                    machine.to_string()
+                };
+                self.walk_usage(&path, &nested, machines, blobs);
+                continue;
+            }
+
+            // A stray file at the root belongs to no instance.
+            if machine.is_empty() {
+                continue;
+            }
+
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+
+            // Size and write time out of the directory listing rather than a fresh
+            // stat per file: the walk has to stay cheap on a folder with a hundred
+            // thousand blobs.
+            let meta = entry.metadata().ok();
+            let size = meta.as_ref().map_or(0, |meta| meta.len());
+            let local = machine == self.settings.machine_id;
+            let usage = machines
+                .entry(machine.to_string())
+                .or_insert_with(|| MachineUsage::new(machine, local));
+
+            if name == DB_NAME {
+                usage.dbs += 1;
+                usage.db_bytes += size;
+            } else if name.starts_with(DB_NAME) {
+                // The rollback journal is only there mid-transaction; the WAL and
+                // its shared-memory file exist only if something turned WAL on,
+                // and nothing here ever does.
+                let month = path
+                    .parent()
+                    .and_then(|dir| dir.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                usage.sidecars.push(format!("{month}/{name}"));
+            } else if let Some(stem) = name.strip_suffix(BIN_SUFFIX) {
+                if !stem.is_empty() {
+                    usage.blob_bytes += size;
+                    blobs.insert(path, (machine.to_string(), size));
+                }
+            } else if name.ends_with(HIDDEN_SUFFIX) {
+                usage.tombstones += 1;
+            }
+        }
     }
 
     // ------------------------------------------------------------------- editing
@@ -1545,15 +1843,26 @@ fn open_rw(path: &Path) -> Result<Connection, String> {
 /// length still moves the mtime, so the pair is enough to skip an unchanged one.
 fn stamp_of(path: &Path) -> Option<(u64, i64)> {
     let meta = fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
+    Some((meta.len(), modified_ms(&meta).unwrap_or(0)))
+}
+
+/// A file's write time in epoch milliseconds, which is how every timestamp in the
+/// app is held internally. `None` when the platform cannot say.
+fn modified_ms(meta: &fs::Metadata) -> Option<i64> {
+    meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|since| since.as_millis() as i64)
-        .unwrap_or(0);
-
-    Some((meta.len(), mtime))
 }
+
+/// The instance a path inside the history folder belongs to: the first folder
+/// under the root. `None` for the root itself and for anything outside it.
+fn machine_of(root: &Path, path: &Path) -> Option<String> {
+    let rest = path.strip_prefix(root).ok()?;
+    let first = rest.components().next()?;
+    Some(first.as_os_str().to_string_lossy().into_owned())
+}
+
 
 /// Whether this payload would need a `.bin` sibling, which is the same question
 /// as whether `WriteBlobs` off means dropping it. A path list never does.
@@ -2153,6 +2462,100 @@ mod tests {
             .map(|row| row.stem)
             .collect();
         assert_eq!(listed, vec!["t2", "t4"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The usage panel answers with two things that have to line up: the files on
+    /// disk and the rows in the index. What it must not get wrong is a blob with a
+    /// row (accounted for, by kind), a blob without one (waste), a row without its
+    /// blob (a broken entry), and a tombstoned row (neither: its bytes are on their
+    /// way out, and it is off every count).
+    #[test]
+    fn the_usage_scan_joins_the_folder_with_the_index() {
+        let now = settings::now_ms();
+        let (store, dir) = cleanup_store("usage");
+
+        // Ours: an image and an over-long text, each with its blob.
+        let mine = plant(
+            &dir,
+            "mach1",
+            &clip_row("t1", now - DAY, "mach1", "image", "h1", Some("t1.bin")),
+        );
+        let folder = mine.parent().unwrap().to_path_buf();
+        plant(
+            &dir,
+            "mach1",
+            &clip_row("t2", now - 2 * DAY, "mach1", "text", "h2", Some("t2.bin")),
+        );
+        // A blob nothing points at any more.
+        fs::write(folder.join("orphan.bin"), b"orphan-bytes").unwrap();
+
+        // Another instance, three different months: one row in good shape, one whose
+        // blob never arrived, one tombstoned by us and waiting for its owner.
+        plant(
+            &dir,
+            "mach2",
+            &clip_row("u1", now - 40 * DAY, "mach2", "image", "h3", Some("u1.bin")),
+        );
+        let missing = plant(
+            &dir,
+            "mach2",
+            &clip_row("u2", now - 70 * DAY, "mach2", "image", "h4", Some("u2.bin")),
+        );
+        let doomed = plant(
+            &dir,
+            "mach2",
+            &clip_row("u3", now - 100 * DAY, "mach2", "image", "h5", Some("u3.bin")),
+        );
+        fs::remove_file(missing.with_file_name("u2.bin")).unwrap();
+        fs::write(doomed.with_file_name("u3.del"), []).unwrap();
+
+        store.rescan();
+        let scan = store.scan_usage();
+
+        assert!(scan.root_exists);
+        assert!(!scan.local_only);
+        assert_eq!(scan.machines.len(), 2);
+        // Ours first: the numbers that can be acted on are the ones that come first.
+        assert!(scan.machines[0].local);
+        assert!(scan.db_bytes > 0);
+
+        let mine = &scan.machines[0];
+        assert_eq!(mine.machine, "mach1");
+        assert_eq!(mine.rows, 2);
+        assert_eq!(mine.newest_clip_ms, Some(now - DAY));
+        // Every `.bin` on disk counts towards the folder, the orphan included; only
+        // the two the index has rows for are split by kind.
+        assert_eq!(mine.blob_bytes, 10 + 10 + 12);
+        assert_eq!((mine.image_bytes, mine.text_bytes), (10, 10));
+        assert_eq!((mine.orphan_blobs, mine.orphan_bytes), (1, 12));
+        assert_eq!(mine.missing_blobs, 0);
+
+        let theirs = &scan.machines[1];
+        assert_eq!(theirs.machine, "mach2");
+        // The tombstoned row is off the list and out of the counts, and its blob is
+        // not waste: a row points at it, so the reaper will take it. The row whose
+        // blob never arrived is still a row — it is the file that is missing.
+        assert_eq!(theirs.rows, 2);
+        assert_eq!(theirs.blob_bytes, 10 + 10);
+        assert_eq!(theirs.image_bytes, 10);
+        assert_eq!(theirs.missing_blobs, 1);
+        assert_eq!(theirs.orphan_blobs, 0);
+        assert_eq!(theirs.tombstones, 1);
+
+        assert_eq!(scan.blob_bytes, 10 + 10 + 12 + 10 + 10);
+
+        // Unreadable is the state a sync client leaves a database in mid-upload, and
+        // it has to survive the round trip into the panel: the row is on disk and
+        // says nothing.
+        fs::write(folder.join(DB_NAME), b"not a database").unwrap();
+        store.rescan();
+        let scan = store.scan_usage();
+        let mine = &scan.machines[0];
+        assert_eq!(mine.unreadable.len(), 1);
+        // The previous snapshot stays, so the numbers do not collapse.
+        assert_eq!(mine.rows, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

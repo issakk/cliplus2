@@ -1,8 +1,9 @@
-//! The cleanup window: two one-shot tools over the stored history.
+//! The cleanup window: a read-only panel over the stored history, then the two
+//! one-shot tools that delete parts of it.
 //!
-//! Reached from the settings window's 清理… button. Neither tool is a setting —
-//! both are actions whose numbers must be seen before anything is destroyed —
-//! so they live here rather than among the fields that 保存 writes back.
+//! Reached from the settings window's 清理… button. The panel is not a setting
+//! either — it is what the history costs on disk and whether the sync behind it is
+//! still working, which is the context the two destructive tools are read in.
 //!
 //! Each button runs the same shape: a background thread scans (it stats every
 //! blob file, and a sync placeholder can turn that into a network round trip,
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::log;
-use crate::store::{BinPreview, BinScan, BinScope, DupeScan};
+use crate::store::{BinPreview, BinScan, BinScope, DupeScan, UsageScan};
 use crate::win::{self, HWND, LPARAM, LRESULT, WPARAM};
 
 /// One scan-confirm-run ride at a time, across window closes and reopens: the
@@ -34,6 +35,7 @@ const WM_BINS_SCANNED: u32 = win::WM_APP + 1;
 const WM_BINS_DONE: u32 = win::WM_APP + 2;
 const WM_DUPES_SCANNED: u32 = win::WM_APP + 3;
 const WM_DUPES_DONE: u32 = win::WM_APP + 4;
+const WM_USAGE_SCANNED: u32 = win::WM_APP + 5;
 
 const ID_BINS_TITLE: usize = 1;
 const ID_SEP1: usize = 2;
@@ -49,6 +51,13 @@ const ID_DUPES_NOTE: usize = 11;
 const ID_DUPES_RUN: usize = 12;
 const ID_STATUS: usize = 13;
 const ID_CLOSE: usize = 14;
+/// The usage panel above everything else: this window's numbers come before the
+/// two things that delete, so it opens on what the history costs and whether the
+/// sync behind it is still working.
+const ID_USAGE_TITLE: usize = 15;
+const ID_SEP0: usize = 16;
+const ID_USAGE_LIST: usize = 17;
+const ID_USAGE_RUN: usize = 18;
 /// The two labels beside the numeric fields, one per row.
 const SUFFIX_ID_BASE: usize = 100;
 
@@ -93,8 +102,20 @@ const CLIENT_WIDTH: i32 = MARGIN * 2 + CONTENT_WIDTH;
 const EDIT_X: i32 = MARGIN + RADIO_WIDTH + 8;
 const SUFFIX_X: i32 = EDIT_X + FIELD_WIDTH + 8;
 const SUFFIX_WIDTH: i32 = MARGIN + CONTENT_WIDTH - SUFFIX_X;
+// The usage panel comes first, and everything below is measured from `H1_TOP`,
+// which is why it is defined here rather than woven into the offsets: adding a
+// section on top is one constant and no arithmetic on the ones below.
+const H0_TOP: i32 = MARGIN;
+const SEP0_Y: i32 = H0_TOP + HEADER_TO_SEP;
+const LIST0_Y: i32 = SEP0_Y + SEP_TO_CONTENT;
+/// A fixed height, not one row per machine: the panel scrolls instead of growing,
+/// because this window's size is computed from constants and a machine that showed
+/// up overnight must not push the buttons off the bottom.
+const LIST0_HEIGHT: i32 = 96;
+const BTN0_Y: i32 = LIST0_Y + LIST0_HEIGHT + 10;
 
-const H1_TOP: i32 = MARGIN;
+
+const H1_TOP: i32 = BTN0_Y + BUTTON_HEIGHT + 16;
 const SEP1_Y: i32 = H1_TOP + HEADER_TO_SEP;
 const R1_Y: i32 = SEP1_Y + SEP_TO_CONTENT;
 const R2_Y: i32 = R1_Y + ROW_STEP;
@@ -165,6 +186,58 @@ pub fn create() -> bool {
     let label_style = win::WS_CHILD | win::WS_VISIBLE;
     let radio_style = win::WS_CHILD | win::WS_VISIBLE | win::WS_TABSTOP | win::BS_AUTORADIOBUTTON;
     let button_style = win::WS_CHILD | win::WS_VISIBLE | win::WS_TABSTOP | win::BS_PUSHBUTTON;
+
+    let list_style = win::WS_CHILD
+        | win::WS_VISIBLE
+        | win::WS_BORDER
+        | win::WS_VSCROLL
+        | win::WS_TABSTOP
+        | win::LBS_NOINTEGRALHEIGHT;
+
+    win::create_child_id(
+        "STATIC",
+        "磁盘占用与同步状态",
+        label_style,
+        hwnd,
+        ID_USAGE_TITLE,
+        MARGIN,
+        H0_TOP,
+        CONTENT_WIDTH,
+        HEADER_HEIGHT,
+    );
+    win::create_child_id(
+        "STATIC",
+        "",
+        label_style,
+        hwnd,
+        ID_SEP0,
+        MARGIN,
+        SEP0_Y,
+        CONTENT_WIDTH,
+        1,
+    );
+    win::create_child_id(
+        "LISTBOX",
+        "",
+        list_style,
+        hwnd,
+        ID_USAGE_LIST,
+        MARGIN,
+        LIST0_Y,
+        CONTENT_WIDTH,
+        LIST0_HEIGHT,
+    );
+    win::create_child_id(
+        "BUTTON",
+        "重新统计",
+        button_style,
+        hwnd,
+        ID_USAGE_RUN,
+        MARGIN,
+        BTN0_Y,
+        BUTTON_WIDTH,
+        BUTTON_HEIGHT,
+    );
 
     win::create_child_id(
         "STATIC",
@@ -452,6 +525,32 @@ fn layout(hwnd: HWND, scale: f64) {
     let y = |value: i32| win::scaled(value, scale);
 
     place(
+        ID_USAGE_TITLE,
+        header_font,
+        margin,
+        y(H0_TOP),
+        content_width,
+        header_height,
+    );
+    place(ID_SEP0, font, margin, y(SEP0_Y), content_width, y(1));
+    place(
+        ID_USAGE_LIST,
+        font,
+        margin,
+        y(LIST0_Y),
+        content_width,
+        win::scaled(LIST0_HEIGHT, scale),
+    );
+    place(
+        ID_USAGE_RUN,
+        font,
+        margin,
+        y(BTN0_Y),
+        button_width,
+        button_height,
+    );
+
+    place(
         ID_BINS_TITLE,
         header_font,
         margin,
@@ -550,6 +649,9 @@ pub fn show() {
     // window was closed; a fresh open starts clean either way.
     set_busy(false);
     set_status("");
+    // Every open re-reads the folder: this panel is what tells a quiet sync failure
+    // apart from a quiet week, so it must not show last week's answer.
+    refresh_usage();
 
     let cursor = win::cursor_position();
     let area = win::work_area_at(cursor);
@@ -595,6 +697,10 @@ fn set_busy(busy: bool) {
 
     win::enable_window(win::child_by_id(hwnd, ID_BINS_RUN), !busy);
     win::enable_window(win::child_by_id(hwnd, ID_DUPES_RUN), !busy);
+    // The usage walk is read-only, so its button answers to two things: a cleanup
+    // in flight, and a walk already running.
+    let walking = USAGE_IN_FLIGHT.load(Ordering::SeqCst);
+    win::enable_window(win::child_by_id(hwnd, ID_USAGE_RUN), !busy && !walking);
 }
 
 fn parse_field(id: usize, default: u32) -> Result<u32, String> {
@@ -633,11 +739,184 @@ fn scope_line(scope: BinScope) -> String {
 }
 
 fn human_bytes(bytes: u64) -> String {
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        return format!("{gb:.2} GB");
+    }
+
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 1.0 {
         format!("{mb:.1} MB")
     } else {
         format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
+}
+
+// ------------------------------------------------------------------ usage panel
+
+/// Whether a walk of the history folder is running. Its own flag rather than the
+/// cleanup one: the walk only reads, so it may run beside a cleanup, and it starts
+/// by itself when the window opens instead of on a button.
+static USAGE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Replaces the panel's contents. A listbox because the panel is a list of facts —
+/// one line per machine, then whatever is going wrong — and the box scrolls when
+/// the machines outgrow the fixed height instead of the window growing.
+fn put_list_lines(lines: &[String]) {
+    let list = field(ID_USAGE_LIST);
+    if list == 0 {
+        return;
+    }
+
+    unsafe {
+        win::SendMessageW(list, win::LB_RESETCONTENT, 0, 0);
+        for line in lines {
+            let wide = win::wide(line);
+            win::SendMessageW(list, win::LB_ADDSTRING, 0, wide.as_ptr() as LPARAM);
+        }
+    }
+}
+
+fn list_line_count() -> usize {
+    let list = field(ID_USAGE_LIST);
+    if list == 0 {
+        return 0;
+    }
+
+    unsafe { win::SendMessageW(list, win::LB_GETCOUNT, 0, 0) as usize }
+}
+
+/// Starts a walk of the history folder on a thread of its own — it stats every blob
+/// on disk, and under a sync client even that can turn into a network round trip,
+/// so the window thread stays out of it.
+///
+/// Every open re-reads rather than caching: numbers that are quietly stale are the
+/// failure this panel exists to show.
+fn refresh_usage() {
+    let Some(store) = crate::store() else {
+        return;
+    };
+    let Some(hwnd) = WINDOW.get().copied() else {
+        return;
+    };
+    if USAGE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    // Only when there is nothing to look at: a panel that already holds numbers
+    // keeps them until the new ones arrive.
+    if list_line_count() == 0 {
+        put_list_lines(&["正在统计…".to_string()]);
+    }
+    win::enable_window(field(ID_USAGE_RUN), false);
+
+    std::thread::spawn(move || {
+        let scan = store.scan_usage();
+        win::post_message(
+            hwnd,
+            WM_USAGE_SCANNED,
+            0,
+            Box::into_raw(Box::new(scan)) as LPARAM,
+        );
+    });
+}
+
+/// The panel, one line per fact: the machines first, then everything that looks
+/// wrong, then the totals.
+fn usage_lines(scan: &UsageScan) -> Vec<String> {
+    let now_year = crate::settings::current_year();
+    let mut lines: Vec<String> = Vec::new();
+
+    for machine in &scan.machines {
+        let name = if machine.local {
+            format!("{}（本机）", machine.machine)
+        } else {
+            machine.machine.clone()
+        };
+
+        lines.push(format!(
+            "{name} · {} 库 · {}（图片 {} / 长文本 {}）· {} 条 · 最新 {}",
+            machine.dbs,
+            human_bytes(machine.db_bytes + machine.blob_bytes),
+            human_bytes(machine.image_bytes),
+            human_bytes(machine.text_bytes),
+            machine.rows,
+            time_text(machine.newest_clip_ms, now_year),
+        ));
+    }
+
+    if scan.machines.is_empty() {
+        lines.push("这个目录里还没有任何记录。".to_string());
+    }
+
+    // What a sync that has stopped looks like from here. Everything below is
+    // unusual — a healthy folder prints nothing between the machines and the
+    // totals.
+    for machine in &scan.machines {
+        for sidecar in &machine.sidecars {
+            lines.push(format!(
+                "⚠ {} 里留着 {}：数据库写到一半，或者同步卡在中间",
+                machine.machine, sidecar
+            ));
+        }
+
+        for reason in &machine.unreadable {
+            lines.push(format!(
+                "⚠ {}/{} 读不出来，可能还在上传",
+                machine.machine, reason
+            ));
+        }
+
+        if machine.missing_blobs > 0 {
+            lines.push(format!(
+                "⚠ {} 有 {} 条记录找不到 .bin（网盘没同步下来？）",
+                machine.machine, machine.missing_blobs
+            ));
+        }
+
+        if machine.orphan_blobs > 0 {
+            lines.push(format!(
+                "· {} 有 {} 个 .bin 没有记录引用，白占 {}",
+                machine.machine,
+                machine.orphan_blobs,
+                human_bytes(machine.orphan_bytes)
+            ));
+        }
+
+        if machine.tombstones > 0 {
+            lines.push(format!(
+                "· {} 有 {} 个删除标记，等它自己收走",
+                machine.machine, machine.tombstones
+            ));
+        }
+    }
+
+    if scan.local_only {
+        lines.push(format!(
+            "⚠ 没找到网盘目录，历史只在本机：{}",
+            scan.root.display()
+        ));
+    } else if !scan.root_exists {
+        lines.push(format!("⚠ 历史目录还不存在：{}", scan.root.display()));
+    }
+
+    lines.push(format!(
+        "合计 {}（库 {} + .bin {}）· 统计于 {} · 上次全量重扫 {}",
+        human_bytes(scan.db_bytes + scan.blob_bytes),
+        human_bytes(scan.db_bytes),
+        human_bytes(scan.blob_bytes),
+        time_text(Some(crate::settings::now_ms()), now_year),
+        time_text(scan.last_scan_ms, now_year),
+    ));
+
+    lines
+}
+
+/// A timestamp the way the rows spell one; `None` is a dash.
+fn time_text(at: Option<i64>, now_year: u16) -> String {
+    match at {
+        Some(at) => crate::index::format_when(at, now_year),
+        None => "—".to_string(),
     }
 }
 
@@ -887,6 +1166,7 @@ extern "system" fn window_proc(
                     }
                     ID_BINS_RUN => start_bins(),
                     ID_DUPES_RUN => start_dupes(),
+                    ID_USAGE_RUN => refresh_usage(),
                     ID_CLOSE => hide(),
                     _ => {}
                 }
@@ -919,6 +1199,22 @@ extern "system" fn window_proc(
             }
 
             confirm_dupes(*scan);
+            0
+        }
+
+        WM_USAGE_SCANNED => {
+            let scan = unsafe { Box::from_raw(lparam as *mut UsageScan) };
+
+            // The flag and the button are released either way: the walk is done,
+            // whether or not the window is still there to show its result.
+            USAGE_IN_FLIGHT.store(false, Ordering::SeqCst);
+            if !CLEANUP_IN_FLIGHT.load(Ordering::SeqCst) {
+                win::enable_window(field(ID_USAGE_RUN), true);
+            }
+
+            if unsafe { win::IsWindowVisible(hwnd) } != 0 {
+                put_list_lines(&usage_lines(&scan));
+            }
             0
         }
 
@@ -979,7 +1275,7 @@ extern "system" fn window_proc(
         win::WM_CTLCOLORSTATIC => {
             let control = lparam as win::HWND;
             match win::dialog_ctrl_id(control) {
-                ID_SEP1 | ID_SEP2 => win::dialog_line_brush() as win::LRESULT,
+                ID_SEP0 | ID_SEP1 | ID_SEP2 => win::dialog_line_brush() as win::LRESULT,
                 _ => {
                     win::dialog_static_text(
                         wparam as win::HDC,

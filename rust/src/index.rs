@@ -507,6 +507,23 @@ impl Index {
             .collect()
     }
 
+    /// Whether this clip is tombstoned: off every list, and due to be reaped by
+    /// the machine that owns its folder.
+    pub fn is_hidden(&self, stem: &str) -> bool {
+        self.hidden.contains(stem)
+    }
+
+    /// Runs `visit` over every clip the index holds, tombstones included.
+    ///
+    /// The usage scan reads the whole history twice — once for the counts the popup
+    /// shows, once to match rows against the blob files on disk — and `visible_items`
+    /// would clone every preview and source prefix in the index to do it.
+    pub fn for_each_item<F: FnMut(&ClipItem)>(&self, mut visit: F) {
+        for item in &self.items {
+            visit(item);
+        }
+    }
+
     /// Pinned rows first, then newest first. One pass over the items rather than
     /// a pinned pass followed by a rest pass: with a needle that matches little
     /// or nothing the whole index is walked, and that walk happens on the popup's
@@ -874,7 +891,10 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 /// column on every row, and the list is in time order — a timestamp without a year
 /// is from this year, and one with a year is old enough that `01-05` alone would
 /// read as five days ago.
-fn format_when(at: i64, now_year: u16) -> String {
+///
+/// Public because the usage panel prints the same kind of timestamp: a time in this
+/// app should read the same way wherever it is shown.
+pub fn format_when(at: i64, now_year: u16) -> String {
     let when = win::local_datetime(at);
 
     if when.year == now_year {

@@ -118,6 +118,12 @@ pub struct Settings {
 
     #[serde(skip)]
     pub sync_root: PathBuf,
+    /// Whether that root is the local fallback rather than a folder some sync
+    /// client owns. Only the fallback says so — a path the user typed is taken as
+    /// typed — and it is the one case where the history provably never leaves this
+    /// machine, which is what the usage panel warns about.
+    #[serde(skip)]
+    pub sync_root_local_only: bool,
 
     #[serde(skip)]
     pub machine_id: String,
@@ -141,6 +147,7 @@ impl Default for Settings {
             app_dir: PathBuf::new(),
             sync_root: PathBuf::new(),
             machine_id: String::new(),
+            sync_root_local_only: false,
         }
     }
 }
@@ -164,8 +171,10 @@ impl Settings {
 
         settings.app_dir = dir;
         settings.machine_id = load_machine_id(&settings.app_dir);
-        settings.sync_root =
+        let (root, local_only) =
             resolve_sync_root(&settings.app_dir, settings.sync_root_override.as_deref());
+        settings.sync_root = root;
+        settings.sync_root_local_only = local_only;
 
         // Rewritten every start so a first run leaves an editable file behind.
         if let Err(err) = settings.save() {
@@ -305,11 +314,16 @@ fn virtual_key(name: &str) -> Option<u32> {
     None
 }
 
-fn resolve_sync_root(app_dir: &Path, over: Option<&str>) -> PathBuf {
+/// The history folder, and whether it is the local fallback: no sync client found
+/// it, so nothing is leaving this machine.
+fn resolve_sync_root(app_dir: &Path, over: Option<&str>) -> (PathBuf, bool) {
     if let Some(value) = over {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            // Taken as typed. The user may be pointing at a provider this code has
+            // never heard of, and guessing "that does not look like a cloud folder"
+            // from the path would be wrong more often than it is right.
+            return (PathBuf::from(trimmed), false);
         }
     }
 
@@ -317,13 +331,13 @@ fn resolve_sync_root(app_dir: &Path, over: Option<&str>) -> PathBuf {
         if let Some(value) = env::var_os(variable) {
             let path = PathBuf::from(value);
             if !path.as_os_str().is_empty() {
-                return path.join("ClipPlus");
+                return (path.join("ClipPlus"), false);
             }
         }
     }
 
     // No known sync provider: everything still works, just single-machine.
-    app_dir.join("sync")
+    (app_dir.join("sync"), true)
 }
 
 fn load_machine_id(dir: &Path) -> String {

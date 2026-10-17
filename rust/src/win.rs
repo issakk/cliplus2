@@ -201,6 +201,7 @@ pub const LBS_HASSTRINGS: u32 = 0x0040;
 pub const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 pub const LBS_EXTENDEDSEL: u32 = 0x0800;
 pub const LB_ADDSTRING: u32 = 0x0180;
+pub const LB_GETCOUNT: u32 = 0x018B;
 pub const LB_RESETCONTENT: u32 = 0x0184;
 pub const LB_SETSEL: u32 = 0x0185;
 pub const LB_SETCURSEL: u32 = 0x0186;
