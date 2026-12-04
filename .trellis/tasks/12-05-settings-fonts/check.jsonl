@@ -1,0 +1,4 @@
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Review native controls, page focus, live theme and layout sizing"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Verify configuration compatibility and tests"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Verify failure does not publish unsaved preferences"}
+{"file":".trellis/tasks/12-05-settings-fonts/research/font-api.md","reason":"Check actual native font APIs and preview weight independence"}

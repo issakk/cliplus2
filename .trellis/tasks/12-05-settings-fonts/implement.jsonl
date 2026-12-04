@@ -1,0 +1,4 @@
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Native CPUI composition, accessibility, theme and window conventions"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Configuration and test conventions"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Preserve save and load failure semantics"}
+{"file":".trellis/tasks/12-05-settings-fonts/research/font-api.md","reason":"Pinned font setup, preview baseline and restart limitation"}

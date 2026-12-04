@@ -20,8 +20,9 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
 
 - One module per window: `rust/src/desktop/{popup,settings_ui,cleanup,edit}.rs`, each an
   `impl Desktop` with a single `*_ui(&mut self, ui: &mut Ui<'_>)` entry point.
-- Shared look lives in `base_options()` and constants in `rust/src/desktop.rs`
-  (`UI_FONT_SIZE`, `POPUP_*`, `ROW_HEIGHT`, option label tables).
+- Shared look lives in `font_options()` / `base_options()` in `rust/src/desktop.rs`;
+  typography defaults and ranges live in `rust/src/settings.rs`. `UI_FONT_SIZE` is only
+  a regression-test default, not a runtime font constant.
 - Window state that survives frames is a field on `Desktop` (`chips`, `selected`,
   `cleanup`, `settings`, `edit`). Local widget state uses `ui.local_mut`.
 
@@ -36,9 +37,10 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
   `ui.toggle()`, `ui.alert()`, `ui.empty()`, `ui.spinner()`, `ui.kbd()`, `ui.separator()`,
   `ui.tabs()`, `ui.icon()`. Reach for `ui.canvas` only where the framework has no widget
   (row hit highlighting, thumbnails, the zero-sized IME focus target).
-- **Top-level windows are columns**: heading, then one `ui.scroll().fill()`, then a footer
-  row with the actions. Section content goes in `ui.card()`, never a bare `ui.separator()`
-  stack.
+- **Top-level windows are columns**: one scrollable content area and a footer with
+  actions outside it. Headings may scroll with settings content to keep the footer
+  reachable at large configured text sizes. Use one active settings page/card rather
+  than stacking every page's controls; separate sections inside it with a separator.
 - **Labels carry only the name; units and defaults go in `field.description(..)`**, so the
   form's label column stays narrow.
 - **Errors are `ui.alert(msg).danger()`**, not a bare red text line.
@@ -54,6 +56,25 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
   search box `Response`; don't infer it from `hovered`.
 - The IME target is a zero-sized `ui.canvas(0, 0).focusable().ime()` declared before the
   search input, with `ui.set_ime_caret` giving the candidate window a one-pixel caret.
+
+## Typography and settings pages
+
+- `UiFontSize` (10–32, default 15) and `UiFontWeight` (100–900, default 400) are local
+  `settings.json` preferences. Keep the PascalCase keys and serde defaults for old files.
+- Size changes publish via `ui.set_theme` only after settings save succeeds. The pinned
+  CPUI runner shares a startup `FontSet` between windows; it has no public UI-level
+  font-set setter, so a global weight change requires exiting the tray app and restarting.
+- Keep the Microsoft YaHei UI / Microsoft YaHei / system UI family fallback chain.
+- Preview draft typography with `ui.with_theme(theme.with_font_size(draft_size), ..)`;
+  this preserves system text scaling. Use the real `FontKind` returned by `FontSet::add`
+  for an explicit `FontWeight::NORMAL` preview stack: text weight is a distance from
+  its font stack's regular weight, not an absolute override of the global font set.
+- Key settings content by `SettingsPage`; widgets on different pages must not reuse
+  each other's cursor or focus IDs. A disappearing hotkey field must explicitly release
+  recording/focus suspension because it cannot report lost focus after it is removed.
+- Large fonts need vertical field layouts, scrolling tabs and tooltip-labelled compact
+  actions. Popup chrome metrics must match its explicit native card padding. Editor
+  height budgets include an input row, footer and at least one row of error feedback.
 
 ## Accessibility
 

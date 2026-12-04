@@ -18,7 +18,9 @@
   "commit": null,
   "pr_url": null,
   "subtasks": [],
-  "children": [],
+  "children": [
+    "12-05-settings-fonts"
+  ],
   "parent": null,
   "relatedFiles": [],
   "notes": "",
