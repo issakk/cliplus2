@@ -77,7 +77,7 @@ impl Desktop {
         let mut action: Option<Action> = None;
         if !dialog_open && !composing {
             if !menu_open && focus_owned {
-                let page = (self.visible_rows.saturating_sub(1)).max(1) as isize;
+                let page = page_rows(self.visible_rows);
                 if raw_key(ui, Key::Up) {
                     self.move_caret(-1, shift);
                 }
@@ -152,12 +152,8 @@ impl Desktop {
         // bottom edge instead of clipping the oldest one.
         let row_step = row_paint + 2.0;
         let available = (height - pad * 2.0 - band * 2.0 - gap * 2.0).max(row_height);
-        let list_height = if self.items.is_empty() {
-            available
-        } else {
-            ((self.items.len() as f32) * row_step).min(available)
-        };
-        self.visible_rows = ((list_height / row_step).floor() as usize).max(1);
+        let (list_height, visible_rows) = list_layout(self.items.len(), available, row_step);
+        self.visible_rows = visible_rows;
         let thumb = (row_paint * 0.74).min(64.0);
         // The two dropdowns show the chosen value in their label; the widest
         // (时间:近30天) has to fit at the system's text size too.
@@ -829,6 +825,23 @@ impl Desktop {
     }
 }
 
+/// The list is as tall as the rows it holds, up to the space between the tab
+/// strip and the top padding. An empty list keeps the whole space so the hint
+/// does not sit under the search box.
+fn list_layout(items: usize, available: f32, row_step: f32) -> (f32, usize) {
+    let height = if items == 0 {
+        available
+    } else {
+        ((items as f32) * row_step).min(available)
+    };
+    (height, ((height / row_step).floor() as usize).max(1))
+}
+
+/// A page keeps one row of overlap, so a jump never lands blind.
+fn page_rows(visible: usize) -> isize {
+    visible.saturating_sub(1).max(1) as isize
+}
+
 /// One text line of a row, with the search hits marked in place. `meta` is the
 /// smaller second line; `pinned` prefixes the star the GDI row drew in its own
 /// column.
@@ -887,4 +900,29 @@ fn text_runs(
 
 fn raw_key(ui: &Ui<'_>, key: Key) -> bool {
     ui.input().keys.contains(&key)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_is_as_tall_as_the_rows_it_holds() {
+        // Three rows of space, five clips: three rows shown.
+        assert_eq!(list_layout(5, 138.0, 46.0), (138.0, 3));
+        // Two clips in the same space: the list shrinks to them, so the newest one
+        // is still the row next to the search box.
+        assert_eq!(list_layout(2, 138.0, 46.0), (92.0, 2));
+        // Nothing matched: the area stays, an empty list is not a broken one.
+        assert_eq!(list_layout(0, 138.0, 46.0), (138.0, 3));
+        // Squeezed to nothing: one row is still placed rather than zero.
+        assert_eq!(list_layout(4, 0.0, 46.0), (0.0, 1));
+    }
+
+    #[test]
+    fn a_page_is_one_row_short_of_what_fits() {
+        assert_eq!(page_rows(8), 7);
+        assert_eq!(page_rows(3), 2);
+        // The minimum window still has somewhere to go.
+        assert_eq!(page_rows(1), 1);
+    }
 }

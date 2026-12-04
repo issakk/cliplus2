@@ -1427,6 +1427,18 @@ fn clamp_position(position: (i32, i32), size: (i32, i32)) -> (i32, i32) {
         y: position.1,
     };
     let area = win::work_area_at(anchor);
+    clamp_to_area(position, size, area, scale)
+}
+
+/// Pulls a physical position back into `area`, given the popup's logical size
+/// and that monitor's scale. Kept pure so a monitor change can be tested
+/// without one.
+fn clamp_to_area(
+    position: (i32, i32),
+    size: (i32, i32),
+    area: win::RECT,
+    scale: f64,
+) -> (i32, i32) {
     let width = (size.0 as f64 * scale).round() as i32;
     let height = (size.1 as f64 * scale).round() as i32;
 
@@ -1446,6 +1458,12 @@ fn centered_on_cursor(width: f32, height: f32) -> (i32, i32) {
     let cursor = win::cursor_position();
     let area = win::work_area_at(cursor);
     let scale = monitor_scale(cursor.x, cursor.y);
+    centered_in_area(area, width, height, scale)
+}
+
+/// Centres a logical-size window in a physical work area. Pure for the same
+/// reason as `clamp_to_area`.
+fn centered_in_area(area: win::RECT, width: f32, height: f32, scale: f64) -> (i32, i32) {
     let width = (width as f64 * scale).round() as i32;
     let height = (height as f64 * scale).round() as i32;
 
@@ -1613,4 +1631,64 @@ pub(super) fn command_key(ui: &Ui<'_>, key: char) -> bool {
                 && shortcut.mods.ctrl
                 && !shortcut.mods.alt
         })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn work_area() -> win::RECT {
+        win::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    #[test]
+    fn remembered_position_wins_unless_it_is_off_screen() {
+        let area = work_area();
+        let size = (600, 400);
+
+        // Remembered: exactly where it was left, including against the right edge.
+        assert_eq!(clamp_to_area((1300, 500), size, area, 1.0), (1300, 500));
+
+        // From a monitor that is gone now: pulled back into this one.
+        assert_eq!(clamp_to_area((2500, -300), size, area, 1.0), (1320, 0));
+
+        // Wider than the screen it has to fit on: the top-left corner is the best
+        // that can be done, and this is the case that panics without the `max`.
+        assert_eq!(clamp_to_area((-500, -500), (2000, 1200), area, 1.0), (0, 0));
+    }
+
+    #[test]
+    fn first_open_is_centred_on_the_work_area() {
+        assert_eq!(centered_in_area(work_area(), 600.0, 400.0, 1.0), (660, 320));
+
+        // On a 150% monitor the same physical work area is smaller in logical
+        // pixels, so the same logical window sits closer to its corner.
+        assert_eq!(centered_in_area(work_area(), 600.0, 400.0, 1.5), (340, 147));
+    }
+
+    #[test]
+    fn time_chips_answer_with_absolute_bounds() {
+        let now = crate::settings::now_ms();
+
+        assert_eq!(TimeChip::All.since_ms(now), None);
+
+        // Midnight is the instant minus the time of day, which is the whole trick.
+        let t = win::local_datetime(now);
+        let into_day = i64::from(t.hour) * 3_600_000
+            + i64::from(t.minute) * 60_000
+            + i64::from(t.second) * 1_000
+            + i64::from(t.milliseconds);
+        assert_eq!(TimeChip::Today.since_ms(now), Some(now - into_day));
+        // The bound is inclusive: a clip captured at exactly midnight is "today".
+        assert!(TimeChip::Today
+            .since_ms(now)
+            .is_some_and(|since| since <= now));
+
+        assert_eq!(TimeChip::Seven.since_ms(now), Some(now - 7 * 86_400_000));
+        assert_eq!(TimeChip::Thirty.since_ms(now), Some(now - 30 * 86_400_000));
+    }
 }
