@@ -1,0 +1,5 @@
+{"file": ".trellis/tasks/12-05-cpui-native-visuals/prd.md", "reason": "Check the diff against the acceptance list, especially no behaviour change"}
+{"file": ".trellis/tasks/12-04-cpui-full-rewrite/prd.md", "reason": "Regression checklist for popup keyboard, IME, tray, hotkey and secondary windows"}
+{"file": ".trellis/tasks/12-04-cpui-full-rewrite/research/cpui-api-notes.md", "reason": "Verify only documented pinned APIs are used"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "Native component and keyboard focus review"}
+{"file": ".trellis/tasks/12-05-cpui-native-visuals/research/native-api-notes.md", "reason": "Pinned API and layout regression checks"}
