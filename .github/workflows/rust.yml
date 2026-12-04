@@ -147,3 +147,23 @@ jobs:
             --notes "main 分支最新一次构建 · commit ${{ github.sha }}"
 
           echo "### [下载 ClipPlus.exe](https://github.com/${{ github.repository }}/releases/latest/download/ClipPlus.exe)" >> "$GITHUB_STEP_SUMMARY"
+
+      # The cpui branch has the shipping app built the same way, but `latest`
+      # must stay the stable main build. A separate tag gives the refactor a
+      # fixed, login-free download without pretending it is the stable release.
+      - name: Publish the CPUI preview
+        if: success() && github.ref == 'refs/heads/cpui'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view cpui-latest >/dev/null 2>&1; then
+            gh release delete cpui-latest --yes --cleanup-tag
+          fi
+
+          gh release create cpui-latest target/release/ClipPlus.exe \
+            --target "${{ github.sha }}" \
+            --title "ClipPlus CPUI 预览构建" \
+            --notes "cpui 分支的 CPUI 窗口重构预览，含托盘和真实历史；不是 main 的稳定版，也不是 cpui-spike 探针。commit ${{ github.sha }}"
+
+          echo "### [下载 CPUI 预览 ClipPlus.exe](https://github.com/${{ github.repository }}/releases/download/cpui-latest/ClipPlus.exe)" >> "$GITHUB_STEP_SUMMARY"
