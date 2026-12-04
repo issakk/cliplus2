@@ -7,7 +7,7 @@
 mod cleanup;
 mod edit;
 mod popup;
-mod settings;
+mod settings_ui;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};

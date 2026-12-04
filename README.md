@@ -173,7 +173,7 @@ rust/src/
   win.rs               平台半边的 Win32 声明（手写，不引 windows-sys）：窗口/消息/剪贴板/注入/托盘/DPI 查询
   desktop.rs           CPUI App:四个窗口共享的状态、事件、动作和布局记忆
   desktop/popup.rs     搜索弹窗:列表/筛选/机器 tab/缩略图/右键菜单/多选
-  desktop/settings.rs  设置窗口:热键录制、各项配置、保存校验
+  desktop/settings_ui.rs 设置窗口:热键录制、各项配置、保存校验
   desktop/cleanup.rs   清理窗口:.bin 大条目与重复文本的扫描→确认→后台执行
   desktop/edit.rs      编辑窗口:改写一条文本记录(Ctrl+Enter 保存 / Esc 取消)
   platform.rs          平台线程:全局热键 + 剪贴板监听 + 托盘消息;
