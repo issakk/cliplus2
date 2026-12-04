@@ -14,6 +14,7 @@ use crate::log;
 impl Desktop {
     pub(super) fn popup_ui(&mut self, ui: &mut Ui<'_>) {
         let focus_search = std::mem::take(&mut self.popup_search_focus_pending);
+        let mut want_search_focus = focus_search;
         if std::mem::take(&mut self.popup_focus_pending) || focus_search {
             // A hotkey can summon a window into the foreground of another app;
             // winit's create is not dependable about activation there. The same
@@ -223,7 +224,6 @@ impl Desktop {
         let mut other_focus = false;
         let mut menu_alive = false;
         let mut want_list_focus = false;
-        let mut want_search_focus = focus_search;
         let mut list_focus_response = None;
         let mut thumb_requests: Vec<String> = Vec::new();
 
