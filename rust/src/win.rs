@@ -156,6 +156,12 @@ pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_SETICON: u32 = 0x0080;
+
+/// Extended window style indexes and the no-activate bit: an input-method
+/// candidate or a tooltip can be the foreground window without taking the
+/// keyboard, so it must not count as the user leaving the popup.
+pub const GWL_EXSTYLE: i32 = -20;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub const ICON_SMALL: usize = 0;
 pub const ICON_BIG: usize = 1;
 
@@ -601,8 +607,10 @@ extern "system" {
     pub fn EmptyClipboard() -> i32;
 
     pub fn GetForegroundWindow() -> HWND;
+    pub fn GetActiveWindow() -> HWND;
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetWindowTextLengthW(hWnd: HWND) -> i32;
+    pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> i32;
     pub fn SetWindowTextW(hWnd: HWND, lpString: PCWSTR) -> i32;
     fn SetForegroundWindow(hWnd: HWND) -> i32;
     fn GetCursorPos(lpPoint: *mut POINT) -> i32;
@@ -1830,6 +1838,22 @@ pub fn set_foreground(hwnd: HWND) -> bool {
 /// The window Windows considers foreground: the one that gets the keystrokes.
 pub fn foreground_window() -> HWND {
     unsafe { GetForegroundWindow() }
+}
+
+/// The active window of this thread's input queue. A foreground change to a
+/// no-activate window, such as an IME candidate, leaves this on the popup.
+pub fn active_window() -> HWND {
+    unsafe { GetActiveWindow() }
+}
+
+/// Whether `hwnd` takes no activation, so a foreground change to it is not a
+/// change of the window the user is working in.
+pub fn is_no_activate(hwnd: HWND) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    style & WS_EX_NOACTIVATE != 0
 }
 
 /// The process that owns `hwnd`. Zero when the answer is unavailable, which is

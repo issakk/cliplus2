@@ -17,8 +17,9 @@ impl Desktop {
         // sits in the background. The global hotkey must not stay suspended
         // there, so check who owns the foreground window too.
         let foreground = crate::win::foreground_window();
-        let active = crate::win::window_process_id(foreground) == std::process::id()
-            && crate::win::window_text(foreground) == "ClipPlus 设置";
+        let active = crate::win::is_no_activate(foreground)
+            || (crate::win::window_process_id(foreground) == std::process::id()
+                && crate::win::window_text(foreground) == "ClipPlus 设置");
         if !active && (self.recording || self.settings_focus) {
             self.recording = false;
             self.settings_focus = false;

@@ -893,6 +893,9 @@ impl Desktop {
                 } else {
                     String::new()
                 };
+                // An IME candidate or tooltip can become foreground without
+                // taking activation; the popup is still the window being used.
+                let foreground_takes_no_activation = !own && win::is_no_activate(window);
                 let settings_foreground = own && title == "ClipPlus 设置";
                 if self.settings_seen
                     && (self.settings_focus || self.recording)
@@ -909,11 +912,20 @@ impl Desktop {
                 // the editor are the two that keep it up.
                 let popup_foreground = own && title == "ClipPlus";
                 let editor_foreground = own && title == "ClipPlus 编辑";
+                // A foreground change to a no-activate window (an IME candidate
+                // is the common one) is not the user leaving the popup: the
+                // popup is still this thread's active window.
+                let popup_still_active = self.popup_open && {
+                    let popup = win::find_own_visible_window("ClipPlus");
+                    popup != 0 && win::active_window() == popup
+                };
                 if self.popup_open
                     && !self.modal
                     && !self.popup_dialog_open
                     && !popup_foreground
                     && !editor_foreground
+                    && !popup_still_active
+                    && !foreground_takes_no_activation
                     && settings::now_ms() - self.shown_at >= SHOW_GRACE_MS
                 {
                     self.last_foreground_close = settings::now_ms();
