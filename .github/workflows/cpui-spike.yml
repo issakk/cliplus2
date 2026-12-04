@@ -1,0 +1,145 @@
+name: cpui-spike
+
+# Only the throwaway CPUI popup in `spike/cpui-popup`. The shipping app is built
+# by `rust.yml`; this workflow never touches it, and its release is a separate
+# tag so `latest` keeps pointing at the real ClipPlus.
+
+on:
+  push:
+    branches: [cpui]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Forced colour puts ANSI escapes into the captured log and breaks the
+  # diagnostic grep below.
+  CARGO_TERM_COLOR: never
+  # Same as the shipping build: a single statically linked exe, no VC++ redist.
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: spike/cpui-popup
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spike/cpui-popup -> target
+
+      # First build fetches CPUI from its pinned revision and compiles winit,
+      # swash and the rest, so this is the slow step by far.
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Same trick as rust.yml: rustc's output is not in the annotation format
+      # GitHub wants, so translate it here — from a public API instead of a log
+      # download that needs repository admin.
+      - name: Surface rustc diagnostics
+        if: always()
+        shell: bash
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          [ -f "$LOG" ] || exit 0
+
+          if ! command -v python >/dev/null 2>&1; then
+            echo "::warning::python unavailable; falling back to raw grep"
+            grep -nE '^(error|warning)' "$LOG" | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 0
+          fi
+
+          python - "$LOG" <<'PY'
+          import io
+          import re
+          import sys
+
+          def escape(text):
+              return text.replace("%", "%25").replace("\r", "").replace("\n", " ")
+
+          try:
+              raw = io.open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          except OSError as err:
+              print(f"::error::build log unreadable: {escape(str(err))}")
+              raise SystemExit(0)
+
+          log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
+          pattern = re.compile(
+              r"^(?P<lvl>error|warning)(?:\[[^\]]+\])?: (?P<msg>.+?)\n"
+              r"\s*-->\s*(?P<file>[^\s:]+):(?P<line>\d+):(?P<col>\d+)",
+              re.M,
+          )
+
+          seen = set()
+          for match in pattern.finditer(log):
+              level = "error" if match["lvl"] == "error" else "warning"
+              key = (level, match["file"], match["line"], match["msg"])
+              if key in seen:
+                  continue
+              seen.add(key)
+              print(
+                  "::{} file={},line={},col={}::{}".format(
+                      level,
+                      escape(match["file"]),
+                      match["line"],
+                      match["col"],
+                      escape(match["msg"]),
+                  )
+              )
+
+          if not seen:
+              if re.search(r"^error", log, re.M) or "could not compile" in log:
+                  for line in [l for l in log.strip().splitlines() if l.strip()][-25:]:
+                      print(f"::error::log| {escape(line[:400])}")
+              else:
+                  print("::notice::cpui spike reported no diagnostics")
+          PY
+
+      - name: Size and artifact
+        if: success()
+        shell: bash
+        run: |
+          ls -l target/release/ClipPlusCpuiSpike.exe
+          echo "### CPUI spike" >> "$GITHUB_STEP_SUMMARY"
+          echo "exe: $(stat -c %s target/release/ClipPlusCpuiSpike.exe) bytes · commit ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: success()
+        with:
+          name: ClipPlus-cpui-spike
+          path: spike/cpui-popup/target/release/ClipPlusCpuiSpike.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      # A fixed download URL with no login, like the shipping exe's `latest`
+      # release but on its own tag so the two never overwrite each other.
+      - name: Publish the spike
+        if: success() && github.ref == 'refs/heads/cpui'
+        shell: bash
+        working-directory: spike/cpui-popup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view cpui-spike >/dev/null 2>&1; then
+            gh release delete cpui-spike --yes --cleanup-tag
+          fi
+
+          gh release create cpui-spike target/release/ClipPlusCpuiSpike.exe \
+            --target "${{ github.sha }}" \
+            --title "CPUI spike（一次性原型，非 ClipPlus）" \
+            --notes "cpui 分支的探针：只测热键唤起耗时、中文输入与列表绘制，不含任何剪贴板功能。commit ${{ github.sha }}"
+
+          echo "### [下载 ClipPlusCpuiSpike.exe](https://github.com/${{ github.repository }}/releases/download/cpui-spike/ClipPlusCpuiSpike.exe)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,24 @@
+[package]
+name = "cpui-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Throwaway CPUI popup that measures what a ClipPlus rewrite would have to prove"
+
+[[bin]]
+name = "ClipPlusCpuiSpike"
+path = "src/main.rs"
+
+# Pinned to a commit rather than a version: the APIs this relies on — a borderless
+# window still resized by its edges, `run_in_background`, `Ui::window_position` —
+# landed after 0.1.3 and are only on `main`. The revision is the tree this spike
+# was written against, so the first build has a chance of being the only one.
+[dependencies]
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "f4a1586cfb76d04543f7b0e1c56543852edfc572" }
+
+[profile.release]
+# The same shape as rust/Cargo.toml, so the exe size is comparable.
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
