@@ -30,11 +30,9 @@ fn main() {
 
     let mut resource = winresource::WindowsResource::new();
     resource.set_icon(icon.to_str().expect("icon path is not valid Unicode"));
-    // The Common-Controls v6 dependency is what switches visual styles on for
-    // the process. Without it comctl32 loads 5.82 and every BUTTON renders in
-    // the classic light style, which turns the `DarkMode_Explorer` switch in
-    // `win::dark_theme` into a no-op — the settings window then shows dark
-    // fields under classic light buttons and checkboxes.
+    // Common-Controls v6 no longer styles the app's own windows — CPUI draws
+    // those — but the few system dialogs left (the single-instance warning's
+    // message box) look current only with it, and it costs nothing.
     resource.set_manifest(
         r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>

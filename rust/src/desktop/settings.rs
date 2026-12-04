@@ -1,0 +1,228 @@
+//! The settings window: the same fields as the Win32 dialog, in a CPUI form.
+
+use cpui::{Key, Ui};
+
+use super::{base_options, cleanup_window, Desktop};
+use crate::log;
+use crate::settings::{self, Hotkey};
+
+impl Desktop {
+    pub(super) fn settings_ui(&mut self, ui: &mut Ui<'_>) {
+        if self.recording {
+            if ui.input().keys.contains(&Key::Escape) {
+                self.recording = false;
+                crate::apply_hotkey();
+                self.settings_focus = false;
+            } else if let Some(shortcut) = ui.input().shortcuts.last().copied() {
+                match super::hotkey_text(shortcut) {
+                    Some(text) => {
+                        self.settings.hotkey = text;
+                        self.settings.error = None;
+                        self.recording = false;
+                        crate::apply_hotkey();
+                        self.settings_focus = false;
+                    }
+                    None => {
+                        self.settings.error = Some(
+                            "这个组合不能用：至少需要一个修饰键，只有 F1-F12 能单独使用。"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
+        if !self.recording && ui.key_pressed(Key::Escape) {
+            self.settings_focus = false;
+            crate::apply_hotkey();
+            ui.close_window();
+            return;
+        }
+
+        let theme = ui.theme();
+        ui.column().fill().p(16).gap(12).children(|ui| {
+            ui.heading("ClipPlus 设置");
+
+            ui.scroll().fill().children(|ui| {
+                ui.form().children(|ui| {
+                    ui.field("热键（点录制或直接输入）").children(|ui| {
+                        if self.recording {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.text("按下组合键…（Esc 取消）").muted();
+                                if ui.button("取消").small().clicked() {
+                                    self.recording = false;
+                                    self.settings_focus = false;
+                                    crate::apply_hotkey();
+                                }
+                            });
+                        } else {
+                            let response = ui
+                                .text_input(&mut self.settings.hotkey)
+                                .w(260)
+                                .response();
+
+                            if response.focused() && !self.settings_focus {
+                                crate::suspend_hotkey();
+                                self.settings_focus = true;
+                            }
+                            if !response.focused() && self.settings_focus {
+                                crate::apply_hotkey();
+                                self.settings_focus = false;
+                            }
+
+                            if ui.button("录制").small().clicked() {
+                                self.recording = true;
+                                if !self.settings_focus {
+                                    crate::suspend_hotkey();
+                                    self.settings_focus = true;
+                                }
+                                self.settings.error = None;
+                            }
+                        }
+                    });
+
+                    ui.field("同步目录（留空 = 自动）").children(|ui| {
+                        ui.text_input(&mut self.settings.sync_root).w_fill();
+                    });
+
+                    ui.field("保留天数（0 = 不清理）").children(|ui| {
+                        ui.number_input(&mut self.settings.retention_days, 0..=36500)
+                            .w(160);
+                    });
+
+                    ui.field("单条上限（MB）").children(|ui| {
+                        ui.number_input(&mut self.settings.max_blob_mb, 1..=10240).w(160);
+                    });
+
+                    ui.field("内联文本上限（字符）").children(|ui| {
+                        ui.number_input(&mut self.settings.inline_limit, 0..=1_000_000)
+                            .w(180);
+                    });
+
+                    ui.field("重扫间隔（秒）").children(|ui| {
+                        ui.number_input(&mut self.settings.rescan, 10..=86_400).w(160);
+                    });
+
+                    ui.field("记录").children(|ui| {
+                        ui.row().gap(16).children(|ui| {
+                            ui.checkbox(&mut self.settings.capture_text, "记录文本");
+                            ui.checkbox(&mut self.settings.capture_images, "记录图片");
+                            ui.checkbox(&mut self.settings.capture_files, "记录文件");
+                            ui.checkbox(&mut self.settings.write_blobs, "超限写 .bin");
+                        });
+                    });
+                });
+
+                ui.text(
+                    "热键、记录开关和字号立即生效；勾掉「超限写 .bin」= 超长文本和图片直接丢弃。其余项需重启。",
+                )
+                .text_sm()
+                .muted();
+            });
+
+            if let Some(error) = self.settings.error.as_deref() {
+                ui.text(error).text_color(theme.danger);
+            }
+
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui.button("清理…").clicked() {
+                    self.cleanup_seen = true;
+                    if !ui.is_window_open(cleanup_window()) {
+                        let options = base_options("ClipPlus 清理")
+                            .size(680, 720)
+                            .min_size(520, 640)
+                            .resizable(true);
+                        ui.open_window(cleanup_window(), options);
+                        self.opened_this_update = true;
+                    }
+                    if self.cleanup.usage.is_empty() && !self.cleanup.usage_running {
+                        self.start_usage();
+                    }
+                }
+
+                ui.spacer();
+
+                if ui.button("取消").clicked() {
+                    self.settings_focus = false;
+                    crate::apply_hotkey();
+                    ui.close_window();
+                }
+                if ui.button("保存").primary().clicked() {
+                    self.save_settings(ui);
+                    ui.request_repaint();
+                }
+            });
+        });
+    }
+
+    fn save_settings(&mut self, ui: &mut Ui<'_>) {
+        let Some(mut updated) = crate::current_settings() else {
+            self.settings.error = Some("读不到当前设置，未保存。".to_string());
+            return;
+        };
+
+        let previous = updated.clone();
+        let typed = self.settings.hotkey.trim().to_string();
+        let Some(hotkey) = settings::parse_hotkey(&typed) else {
+            self.settings.error = Some(format!(
+                "热键 “{typed}” 不能用。点进热键框直接按下组合键即可；需要至少一个修饰键（Ctrl/Alt/Shift/Win），只有 F1-F24 能单独使用。"
+            ));
+            return;
+        };
+
+        let unchanged =
+            settings::parse_hotkey(&previous.hotkey).map(Hotkey::text) == Some(hotkey.text());
+        if !unchanged && !combination_is_free(hotkey) {
+            self.settings.error = Some(format!(
+                "“{}” 已经被别的程序占用了，换一个组合。",
+                hotkey.text()
+            ));
+            return;
+        }
+
+        updated.hotkey = hotkey.text();
+        updated.sync_root_override = {
+            let value = self.settings.sync_root.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        updated.retention_days = self.settings.retention_days;
+        updated.max_blob_bytes = self.settings.max_blob_mb as u64 * 1024 * 1024;
+        updated.inline_text_limit = self.settings.inline_limit as usize;
+        updated.rescan_seconds = self.settings.rescan as u64;
+        updated.capture_text = self.settings.capture_text;
+        updated.capture_images = self.settings.capture_images;
+        updated.capture_files = self.settings.capture_files;
+        updated.write_blobs = self.settings.write_blobs;
+
+        if let Err(err) = updated.save() {
+            self.settings.error = Some(format!("写入 settings.json 失败：{err}"));
+            return;
+        }
+
+        crate::set_settings(updated);
+        self.settings_focus = false;
+        self.recording = false;
+        crate::apply_hotkey();
+
+        log::info("settings saved");
+        ui.close_window();
+    }
+}
+
+/// Registers the combination for a moment to find out whether anything else
+/// already owns it. Done before saving so the failure is reported here, not
+/// afterwards by `apply_hotkey`.
+fn combination_is_free(hotkey: Hotkey) -> bool {
+    // A null window registers against this thread. Our own registration is
+    // dropped while the field has focus, so this cannot collide with itself.
+    if !crate::win::register_hotkey(0, 0, hotkey.modifiers | crate::win::MOD_NOREPEAT, hotkey.vk) {
+        return false;
+    }
+
+    crate::win::unregister_hotkey(0, 0);
+    true
+}

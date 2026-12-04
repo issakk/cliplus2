@@ -39,6 +39,9 @@ pub enum PlatformEvent {
     TraySettings,
     /// 托盘菜单的退出项:各 UI 收尾自己的部分,再回到这里结束进程。
     Quit,
+    /// 前台窗口换了,给新的进程 id。弹窗靠它实现「点别处就收起」——
+    /// CPUI 把 `WindowEvent::Focused` 内部消化了,没有失去焦点的回调。
+    Foreground(u32),
 }
 
 /// 事件的去处。
@@ -50,7 +53,6 @@ pub type Sink = Box<dyn Fn(PlatformEvent) + Send + Sync>;
 
 static SINK: OnceLock<Sink> = OnceLock::new();
 static PLATFORM_WINDOW: AtomicIsize = AtomicIsize::new(0);
-static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 /// The OS notifies on every format change and one Ctrl+C can raise several;
@@ -59,7 +61,6 @@ static LAST_CLIPBOARD_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
 /// 启动平台线程。`sink` 之后就不再更换——UI 形态在进程生命周期内不变。
 pub fn start(sink: Sink) {
-    MAIN_THREAD_ID.store(win::current_thread_id(), Ordering::SeqCst);
     let _ = SINK.set(sink);
 
     let spawned = std::thread::Builder::new()
@@ -72,12 +73,7 @@ pub fn start(sink: Sink) {
         Err(err) => {
             // 没有平台线程就没有热键、剪贴板和托盘,这个进程没有意义。
             log::error(&format!("platform thread could not be spawned: {err}"));
-            win::post_thread_message(
-                MAIN_THREAD_ID.load(Ordering::SeqCst),
-                win::WM_QUIT,
-                0,
-                0,
-            );
+            emit(PlatformEvent::Quit);
         }
     }
 }
@@ -140,17 +136,33 @@ fn platform_main() {
     if hwnd == 0 {
         let detail = format!("CreateWindowExW failed, err {}", win::last_error());
         log::error(&detail);
-        // 主线程还在它的消息循环里等;直接请它收摊。
-        win::post_thread_message(
-            MAIN_THREAD_ID.load(Ordering::SeqCst),
-            win::WM_QUIT,
-            0,
-            0,
-        );
+        emit(PlatformEvent::Quit);
         return;
     }
     log::info(&format!("platform window ready (hwnd {hwnd:#x})"));
     PLATFORM_WINDOW.store(hwnd, Ordering::SeqCst);
+
+    // The foreground hook is what replaces WM_ACTIVATE for the popup: it reports
+    // which process owns the new foreground window, and the UI decides whether
+    // that means "the user clicked elsewhere". Delivered out of context to this
+    // thread's queue, the same queue the hotkey uses.
+    let hook = unsafe {
+        win::SetWinEventHook(
+            win::EVENT_SYSTEM_FOREGROUND,
+            win::EVENT_SYSTEM_FOREGROUND,
+            0,
+            Some(foreground_changed),
+            0,
+            0,
+            win::WINEVENT_OUTOFCONTEXT,
+        )
+    };
+    if hook == 0 {
+        log::warn(&format!(
+            "SetWinEventHook failed, err {}; the popup will not hide when another window is clicked",
+            win::last_error()
+        ));
+    }
 
     if win::add_clipboard_listener(hwnd) {
         log::info("clipboard listener registered");
@@ -174,7 +186,32 @@ fn platform_main() {
     tray::remove();
     win::remove_clipboard_listener(hwnd);
     win::destroy_window(hwnd);
+    if hook != 0 {
+        unsafe {
+            win::UnhookWinEvent(hook);
+        }
+    }
     log::info("platform thread stopped");
+}
+
+unsafe extern "system" fn foreground_changed(
+    _hook: win::HHOOK,
+    _event: u32,
+    window: win::HWND,
+    object: i32,
+    _child: i32,
+    thread: u32,
+    _time: u32,
+) {
+    // OBJID_WINDOW: the window itself, not a caret or a menu inside it.
+    if object != 0 || window == 0 || thread == 0 {
+        return;
+    }
+
+    let pid = win::window_process_id(window);
+    if pid != 0 {
+        emit(PlatformEvent::Foreground(pid));
+    }
 }
 
 extern "system" fn wnd_proc(
@@ -355,7 +392,12 @@ fn register_hotkey_from_settings() {
     // while it is still held by this process fails against ourselves.
     win::unregister_hotkey(hwnd, HOTKEY_ID);
 
-    if win::register_hotkey(hwnd, HOTKEY_ID, hotkey.modifiers | win::MOD_NOREPEAT, hotkey.vk) {
+    if win::register_hotkey(
+        hwnd,
+        HOTKEY_ID,
+        hotkey.modifiers | win::MOD_NOREPEAT,
+        hotkey.vk,
+    ) {
         log::info(&format!("hotkey registered: {}", settings.hotkey));
     } else {
         let detail = format!(
@@ -373,13 +415,13 @@ fn quit_now() {
     log::info("quit requested");
     tray::remove();
 
-    // 主线程的循环不经过任何窗口,WM_QUIT 直接投给线程是结束它唯一的正规通道。
-    win::post_thread_message(MAIN_THREAD_ID.load(Ordering::SeqCst), win::WM_QUIT, 0, 0);
-
     let hwnd = PLATFORM_WINDOW.load(Ordering::SeqCst);
     if hwnd != 0 {
         // Destroying the message window raises WM_DESTROY, which is what
         // ends this thread's message loop.
         win::destroy_window(hwnd);
     }
+    // Fallback: never leave the UI thread joining a message loop that missed
+    // its WM_DESTROY because the window was already gone.
+    win::post_quit_message(0);
 }

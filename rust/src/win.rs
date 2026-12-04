@@ -32,12 +32,15 @@ pub type HGLOBAL = isize;
 pub type HANDLE = isize;
 pub type HKEY = isize;
 pub type HMODULE = isize;
+/// `HWINEVENTHOOK`, the same handle shape as `HHOOK`.
+pub type HHOOK = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
 pub type PCWSTR = *const u16;
 
 pub type WNDPROC = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+pub type WINEVENTPROC = unsafe extern "system" fn(HHOOK, u32, HWND, i32, i32, u32, u32);
 
 /// The callback shape `EnumChildWindows` walks a window's children with.
 pub type WNDENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> i32;
@@ -142,6 +145,11 @@ pub const NIF_ICON: u32 = 0x0002;
 pub const NIF_TIP: u32 = 0x0004;
 
 pub const WM_APP: u32 = 0x8000;
+
+/// The system's "another window became the foreground" event, and the flag that
+/// delivers it to the thread's message queue rather than as an in-context call.
+pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONUP: u32 = 0x0205;
@@ -561,6 +569,16 @@ extern "system" {
     fn PostQuitMessage(nExitCode: i32);
     fn PostMessageW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> i32;
     fn PostThreadMessageW(idThread: u32, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> i32;
+    pub fn SetWinEventHook(
+        eventMin: u32,
+        eventMax: u32,
+        hmodWinEventProc: HMODULE,
+        pfnWinEventProc: Option<WINEVENTPROC>,
+        idProcess: u32,
+        idThread: u32,
+        dwFlags: u32,
+    ) -> HHOOK;
+    pub fn UnhookWinEvent(hWinEventHook: HHOOK) -> i32;
     fn DestroyWindow(hWnd: HWND) -> i32;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
 
@@ -1262,6 +1280,14 @@ pub fn foreground_context() -> (String, String) {
         .collect();
 
     (process_name_of(hwnd), title)
+}
+
+/// The process that owns `hwnd`, as the foreground hook needs it. Zero when the
+/// window is gone or the query is refused.
+pub fn window_process_id(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
 }
 
 /// The executable that owns `hwnd`, by name only — the same name a capture

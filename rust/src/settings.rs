@@ -76,10 +76,11 @@ pub struct Settings {
     #[serde(rename = "RescanSeconds")]
     pub rescan_seconds: u64,
 
-    /// Where the popup was last left, in screen coordinates. `None` until it is
-    /// dragged somewhere: the first open has nothing to go on and centres itself
-    /// on whichever monitor the cursor is on. Written by the popup, not by the
-    /// settings window, which only ever saves the fields it shows.
+    /// Where the popup was last left, in the physical pixels Windows reports.
+    /// `None` until it is dragged somewhere: the first open centres on the
+    /// monitor the cursor is on. Written by the popup, not by the settings
+    /// window, which only ever saves the fields it shows. A remembered corner
+    /// that is now off-screen is clamped back onto its nearest work area.
     #[serde(rename = "PopupPosition")]
     pub popup_position: Option<(i32, i32)>,
 

@@ -1,0 +1,1489 @@
+//! The CPUI application: one `App` owning every window the old Win32 build had.
+//!
+//! The platform thread still owns the hotkey, the clipboard listener and the tray;
+//! it reaches this thread through a channel plus a `Waker`. Everything that draws
+//! lives here now, and every window is a `cpui::Window` of this one app.
+
+mod cleanup;
+mod edit;
+mod popup;
+mod settings;
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpui::{
+    App, AppControl, Appearance, Bitmap, FontSpec, GenericFamily, Options, Theme, Ui, Waker, Window,
+};
+
+use crate::clip::ClipPayload;
+use crate::index::{ChipFilter, ClipSummary};
+use crate::log;
+use crate::settings;
+use crate::store::{BinPreview, DupeScan, MachineTab, Store, UsageScan};
+use crate::win;
+
+/// The popup's size and minimum, both in logical pixels at 96 DPI.
+const POPUP_WIDTH: f32 = 620.0;
+const POPUP_HEIGHT: f32 = 480.0;
+const POPUP_MIN_WIDTH: f32 = 500.0;
+const POPUP_MIN_HEIGHT: f32 = 300.0;
+
+/// One row of the history: two text lines, as the GDI list drew them.
+const ROW_HEIGHT: f32 = 46.0;
+
+/// The row cap the old list used; beyond this a search is the way to find a clip.
+const MAX_RESULTS: usize = 300;
+
+/// How long a hide may wait for the hotkey's keys to come back up. Hiding while
+/// they are down strands their key-ups in whatever window gets the focus, and
+/// an IME can turn one into a stray 右Alt that fires the hotkey again.
+const HOTKEY_RELEASE_WAIT_MS: i64 = 1000;
+const HOTKEY_POLL_MS: u64 = 16;
+
+/// Deactivation inside this window after a show does not hide the popup: the
+/// first instants jitter while the foreground changes hands.
+const SHOW_GRACE_MS: i64 = 300;
+
+/// Thumbnails decode into this box edge; the row scales the result.
+const THUMB_PX: usize = 96;
+const THUMB_CACHE_CAP: usize = 160;
+
+const HINT_WHEN_EMPTY: &str = "没有匹配的记录";
+const LOADING_HINT: &str = "正在加载完整内容 …";
+
+/// What the `?` says. Kept verbatim from the Win32 popup: this is the one place
+/// the whole search syntax can be read without leaving the popup.
+const HELP_TEXT: &str = "\
+默认只搜记录内容（前 512 字），空格分开的每个词都要命中，顺序和距离随便。
+
+搜索框左边四个按钮：
+  ☑ 应用 / ☑ 标题   勾上后，输入的词也会去搜来源程序（exe 名）和复制那一刻的窗口标题；
+                    勾选会一直记着，不随弹窗关闭重置
+  类型 ▾            点开筛 文本 / 图片 / 文件
+  时间 ▾            点开筛 今天 / 近7天 / 近30天；类型和时间每次打开弹窗会清空
+
+要打字也可以用字段词缀，和按钮、和普通词都能混用：
+  app:chrome        来源程序（只存 exe 名）
+  title:报表        当时那个窗口的标题（存 120 字）
+  time:02-14        行上显示的时间，也能写 time:2025-02
+  machine:本机      机器：本机，或对方的机器 id
+  kind:图片         类型：文本/图片/文件，也可写 text/image/files
+
+不认识的词缀不算词缀——文本里写着 12:30 的照样搜得到（全角冒号 ： 也认）。";
+
+// ------------------------------------------------------------------ window ids
+
+pub(super) fn popup_window() -> Window {
+    Window::named("popup")
+}
+
+pub(super) fn settings_window() -> Window {
+    Window::named("settings")
+}
+
+pub(super) fn cleanup_window() -> Window {
+    Window::named("cleanup")
+}
+
+pub(super) fn edit_window() -> Window {
+    Window::named("edit")
+}
+
+/// Options shared by every window: dark, the same font as the old build, and
+/// the system text size. Window-specific size and frame settings are added by
+/// each opener.
+fn base_options(title: impl Into<String>) -> Options {
+    let theme = Theme::dark().with_font_size(15);
+    Options::new(title)
+        .theme(theme)
+        .appearance(Appearance::Dark)
+        // The old build asked GDI for this family; GDI always handed back some
+        // font, while CPUI needs one that opens. The generic sans-serif keeps an
+        // English Windows install (no YaHei) from failing to start.
+        .font(FontSpec::Name("Microsoft YaHei UI".to_string()))
+        .font(FontSpec::Name("Microsoft YaHei".to_string()))
+        .font(FontSpec::Generic(GenericFamily::SystemUi))
+}
+
+/// The options the CPUI event loop starts with. Every window is opened by the
+/// app itself, so this only carries the shared look.
+pub fn app_options() -> Options {
+    base_options("ClipPlus")
+}
+
+// --------------------------------------------------------------------- events
+
+pub enum Event {
+    Platform(crate::platform::PlatformEvent),
+    Thumb(ThumbResult),
+    Hydrated(Hydrated),
+    Usage(Box<UsageScan>),
+    Bins(Box<BinPreview>),
+    Dupes(Box<DupeScan>),
+    BinsDone(String),
+    DupesDone(String),
+    /// The hotkey's keys are finally up; the number is the popup epoch that
+    /// asked, so a stale wait cannot close a later summon.
+    KeyReleased(usize),
+}
+
+pub(super) struct ThumbResult {
+    stem: String,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum HydrateAction {
+    Paste,
+    Copy,
+    Edit,
+}
+
+pub(super) struct Hydrated {
+    id: usize,
+    action: HydrateAction,
+    stems: Vec<String>,
+    payload: Option<ClipPayload>,
+}
+
+// ---------------------------------------------------------------- popup state
+
+/// The time button's presets. Held as the preset rather than a timestamp, so the
+/// cutoff follows the clock: "近7天" picked yesterday means seven days from now.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TimeChip {
+    #[default]
+    All,
+    Today,
+    Seven,
+    Thirty,
+}
+
+impl TimeChip {
+    fn since_ms(self, now: i64) -> Option<i64> {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+        match self {
+            TimeChip::All => None,
+            TimeChip::Today => {
+                let t = win::local_datetime(now);
+                let into_day = i64::from(t.hour) * 3_600_000
+                    + i64::from(t.minute) * 60_000
+                    + i64::from(t.second) * 1_000
+                    + i64::from(t.milliseconds);
+                Some(now - into_day)
+            }
+            TimeChip::Seven => Some(now - 7 * DAY_MS),
+            TimeChip::Thirty => Some(now - 30 * DAY_MS),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum KindChip {
+    #[default]
+    All,
+    Text,
+    Image,
+    Files,
+}
+
+impl KindChip {
+    fn kind(self) -> Option<crate::clip::ClipKind> {
+        match self {
+            KindChip::All => None,
+            KindChip::Text => Some(crate::clip::ClipKind::Text),
+            KindChip::Image => Some(crate::clip::ClipKind::Image),
+            KindChip::Files => Some(crate::clip::ClipKind::Files),
+        }
+    }
+}
+
+const KIND_OPTIONS: [(KindChip, &str); 4] = [
+    (KindChip::All, "类型 ▾"),
+    (KindChip::Text, "类型:文本"),
+    (KindChip::Image, "类型:图片"),
+    (KindChip::Files, "类型:文件"),
+];
+
+const TIME_OPTIONS: [(TimeChip, &str); 4] = [
+    (TimeChip::All, "时间 ▾"),
+    (TimeChip::Today, "时间:今天"),
+    (TimeChip::Seven, "时间:近7天"),
+    (TimeChip::Thirty, "时间:近30天"),
+];
+
+/// What the four filter controls hold. The two boxes are search *scope* and
+/// persist across opens; the two menus are filters and reset with the box.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Chips {
+    in_app: bool,
+    in_title: bool,
+    kind: KindChip,
+    time: TimeChip,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action {
+    Paste,
+    Copy,
+    Edit,
+    Pin,
+    Delete,
+    SelectAll,
+    Help,
+}
+
+// ---------------------------------------------------------------- edit/cleanup
+
+pub(super) struct EditState {
+    stem: String,
+    text: String,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct SettingsDraft {
+    hotkey: String,
+    sync_root: String,
+    retention_days: u32,
+    max_blob_mb: u32,
+    inline_limit: u32,
+    rescan: u32,
+    capture_text: bool,
+    capture_images: bool,
+    capture_files: bool,
+    write_blobs: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BinScopeChip {
+    #[default]
+    Days,
+    Count,
+}
+
+#[derive(Default)]
+pub(super) struct CleanupState {
+    usage: Vec<String>,
+    usage_running: bool,
+    bins_scope: BinScopeChip,
+    bins_days: u32,
+    bins_keep: u32,
+    bins_loading: bool,
+    bins_pending: Option<Box<BinPreview>>,
+    dupes_pending: Option<Box<DupeScan>>,
+    dupes_loading: bool,
+    in_flight: bool,
+    status: String,
+    open_bins: bool,
+    open_dupes: bool,
+}
+
+impl CleanupState {
+    fn defaults() -> CleanupState {
+        CleanupState {
+            bins_days: 30,
+            bins_keep: 100,
+            ..CleanupState::default()
+        }
+    }
+}
+
+// ------------------------------------------------------------------- the app
+
+pub struct Desktop {
+    store: Arc<Store>,
+    events: Receiver<Event>,
+    tx: Sender<Event>,
+    waker: Arc<Mutex<Option<Waker>>>,
+
+    platform_started: bool,
+    popup_open: bool,
+    /// An open request was queued during this update, so the window list still
+    /// predates it. Reconciliation waits for the next update.
+    opened_this_update: bool,
+    query: String,
+    seen_query: String,
+    items: Vec<ClipSummary>,
+    tabs: Vec<MachineTab>,
+    tab: Option<String>,
+    chips: Chips,
+    selected: BTreeSet<usize>,
+    caret: usize,
+    anchor: usize,
+    scroll_to_caret: bool,
+    needs_refresh: bool,
+    visible_rows: usize,
+    /// Which half of the popup the last keystroke belongs to. Clicking a row
+    /// puts it in the list; typing puts it back in the search box.
+    list_focused: bool,
+    search_focused: bool,
+    /// The row a press started on, and whether the press was merging into an
+    /// existing selection (Ctrl held).
+    drag: Option<(usize, bool)>,
+    drag_row: Option<usize>,
+    menu_row: Option<usize>,
+    delete_stems: Vec<String>,
+    target: isize,
+    shown_at: i64,
+    /// Changes whenever the popup is summoned or dismissed; a hotkey-release
+    /// wait from an older summon must not close a newer one.
+    popup_epoch: usize,
+    /// Guards hydration results: any close, open or newer request invalidates
+    /// the ones still in flight.
+    generation: usize,
+
+    popup_position: Option<(i32, i32)>,
+    popup_size: Option<(i32, i32)>,
+    /// A payload that lives in a `.bin` is being read off the UI thread.
+    loading: bool,
+    /// A paste action that must run only once the popup has actually left the
+    /// screen, so the injected keys land in the target, not in a topmost window.
+    pending_paste: Option<ClipPayload>,
+
+    thumbs: HashMap<String, Bitmap>,
+    thumb_order: VecDeque<String>,
+    thumb_pending: HashSet<String>,
+    thumb_tx: Option<Sender<String>>,
+
+    modal: bool,
+    edit: Option<EditState>,
+
+    settings: SettingsDraft,
+    settings_focus: bool,
+    settings_seen: bool,
+    recording: bool,
+    /// The help dialog was open last frame, so its close can return the focus
+    /// to the search box the way the Win32 popup's always-focused edit did.
+    help_was_open: bool,
+
+    cleanup: CleanupState,
+    cleanup_seen: bool,
+}
+
+impl Desktop {
+    pub fn new(store: Arc<Store>, events: Receiver<Event>, tx: Sender<Event>) -> Desktop {
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        // One worker, serially reading payloads and decoding thumbnails. The
+        // reads can be OneDrive placeholders, so they must never happen on the
+        // frame thread.
+        let (thumb_tx, thumb_rx) = std::sync::mpsc::channel::<String>();
+        {
+            let store = Arc::clone(&store);
+            let tx = tx.clone();
+            let waker = Arc::clone(&waker);
+            if let Err(err) = std::thread::Builder::new()
+                .name("clipplus-thumbs".into())
+                .spawn(move || {
+                    for stem in thumb_rx {
+                        let Some(ClipPayload::Image(png)) = store.read_payload(&stem) else {
+                            continue;
+                        };
+                        let Some((width, height, rgba)) = crate::thumb::decode_png_rgba(&png)
+                        else {
+                            continue;
+                        };
+                        let (width, height, rgba) =
+                            crate::thumb::downscale_rgba(&rgba, width, height, THUMB_PX);
+                        let _ = tx.send(Event::Thumb(ThumbResult {
+                            stem,
+                            width,
+                            height,
+                            rgba,
+                        }));
+                        wake(&waker);
+                    }
+                })
+            {
+                log::warn(&format!(
+                    "thumbnail worker could not be spawned: {err}; image rows keep their placeholder"
+                ));
+            }
+        }
+
+        Desktop {
+            store,
+            events,
+            tx,
+            waker,
+            platform_started: false,
+            popup_open: false,
+            opened_this_update: false,
+            query: String::new(),
+            seen_query: String::new(),
+            items: Vec::new(),
+            tabs: Vec::new(),
+            tab: None,
+            chips: Chips::default(),
+            selected: BTreeSet::new(),
+            caret: 0,
+            anchor: 0,
+            scroll_to_caret: false,
+            needs_refresh: false,
+            visible_rows: 8,
+            list_focused: false,
+            search_focused: false,
+            drag: None,
+            drag_row: None,
+            menu_row: None,
+            delete_stems: Vec::new(),
+            target: 0,
+            shown_at: 0,
+            popup_epoch: 0,
+            generation: 0,
+            popup_position: None,
+            popup_size: None,
+            loading: false,
+            pending_paste: None,
+            thumbs: HashMap::new(),
+            thumb_order: VecDeque::new(),
+            thumb_pending: HashSet::new(),
+            thumb_tx: Some(thumb_tx),
+            modal: false,
+            edit: None,
+            settings: SettingsDraft::default(),
+            settings_focus: false,
+            settings_seen: false,
+            recording: false,
+            help_was_open: false,
+            cleanup: CleanupState::defaults(),
+            cleanup_seen: false,
+        }
+    }
+
+    /// The platform thread is started from the first update rather than `main`:
+    /// the CPUI event loop creates it and sets per-monitor DPI awareness before
+    /// any Win32 window (the tray, the message-only window) exists.
+    fn start_platform(&mut self) {
+        if self.platform_started {
+            return;
+        }
+        self.platform_started = true;
+
+        let tx = Mutex::new(self.tx.clone());
+        let waker = Arc::clone(&self.waker);
+        crate::platform::start(Box::new(move |event| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(Event::Platform(event));
+            }
+            if let Ok(slot) = waker.lock() {
+                if let Some(waker) = slot.as_ref() {
+                    waker.wake();
+                }
+            }
+        }));
+    }
+
+    // ------------------------------------------------------------ window setup
+
+    fn popup_options(&self) -> Options {
+        let size = self
+            .popup_size
+            .unwrap_or((POPUP_WIDTH as i32, POPUP_HEIGHT as i32));
+
+        // Neither smaller than the three-row minimum nor larger than the work
+        // area it is about to open on: a size remembered from a bigger monitor
+        // must not open hanging off this one.
+        let anchor = self
+            .popup_position
+            .map(|(x, y)| win::POINT { x, y })
+            .unwrap_or_else(win::cursor_position);
+        let area = win::work_area_at(anchor);
+        let scale = monitor_scale(anchor.x, anchor.y);
+        let max_width = (((area.right - area.left) as f64 / scale).round() as i32)
+            .max(POPUP_MIN_WIDTH as i32) as f32;
+        let max_height = (((area.bottom - area.top) as f64 / scale).round() as i32)
+            .max(POPUP_MIN_HEIGHT as i32) as f32;
+        let width = (size.0 as f32).clamp(POPUP_MIN_WIDTH, max_width);
+        let height = (size.1 as f32).clamp(POPUP_MIN_HEIGHT, max_height);
+
+        let mut options = base_options("ClipPlus")
+            .size(width, height)
+            .min_size(POPUP_MIN_WIDTH, POPUP_MIN_HEIGHT)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(true);
+
+        if let Some((x, y)) = self.popup_position {
+            // Remembered in physical pixels, the units Win32 reports; CPUI
+            // places windows in logical ones, so the clamped point is converted
+            // with the scale of the monitor it lands on.
+            let (x, y) = clamp_position((x, y), (width as i32, height as i32));
+            let scale = monitor_scale(x, y);
+            options = options.position(
+                (x as f64 / scale).round() as i32,
+                (y as f64 / scale).round() as i32,
+            );
+        } else {
+            let (x, y) = centered_on_cursor(width, height);
+            options = options.position(x, y);
+        }
+
+        options
+    }
+
+    fn open_popup(&mut self, app: &mut AppControl<'_>) {
+        self.query.clear();
+        self.seen_query.clear();
+        self.chips.kind = KindChip::All;
+        self.chips.time = TimeChip::All;
+        self.menu_row = None;
+        self.drag = None;
+        self.drag_row = None;
+        self.delete_stems.clear();
+        self.loading = false;
+        self.pending_paste = None;
+        self.list_focused = false;
+        self.search_focused = true;
+        self.help_was_open = false;
+        self.refresh(true);
+
+        let current = crate::current_settings();
+        self.popup_size = current
+            .as_ref()
+            .and_then(|settings| settings.popup_size)
+            .or(Some((POPUP_WIDTH as i32, POPUP_HEIGHT as i32)));
+        self.popup_position = current
+            .as_ref()
+            .and_then(|settings| settings.popup_position);
+
+        // Captured BEFORE this window takes focus, otherwise it is already too
+        // late. The launcher-palette rule lives in `paste.rs`.
+        self.target = crate::paste::capture_paste_target();
+        self.shown_at = settings::now_ms();
+        self.popup_epoch = self.popup_epoch.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        self.popup_open = true;
+        self.opened_this_update = true;
+        self.modal = self.edit.is_some();
+
+        let options = self.popup_options();
+        app.open_window(popup_window(), options);
+    }
+
+    /// State that must change whether the popup is closed by our UI or by the
+    /// system (Alt+F4): save the layout and invalidate any hydration in flight.
+    fn begin_close_popup(&mut self) {
+        self.save_layout();
+        self.popup_open = false;
+        self.loading = false;
+        self.popup_epoch = self.popup_epoch.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        self.drag = None;
+        self.drag_row = None;
+        self.menu_row = None;
+        self.list_focused = false;
+        self.search_focused = false;
+        self.modal = self.edit.is_some();
+    }
+
+    fn close_popup(&mut self, app: &mut AppControl<'_>) {
+        self.begin_close_popup();
+        app.close_window(popup_window());
+    }
+
+    fn save_layout(&mut self) {
+        let (Some(position), Some(size)) = (self.popup_position, self.popup_size) else {
+            return;
+        };
+        crate::remember_popup_layout(position, size);
+    }
+
+    fn open_settings(&mut self, app: &mut AppControl<'_>) {
+        if !app.windows().contains(&settings_window()) {
+            self.fill_settings();
+        }
+        self.settings_seen = true;
+        self.opened_this_update = true;
+        let options = base_options("ClipPlus 设置")
+            .size(640, 560)
+            .resizable(false);
+        app.open_window(settings_window(), options);
+    }
+
+    fn fill_settings(&mut self) {
+        let Some(current) = crate::current_settings() else {
+            return;
+        };
+
+        self.settings = SettingsDraft {
+            hotkey: current.hotkey.clone(),
+            sync_root: current.sync_root_override.clone().unwrap_or_default(),
+            retention_days: current.retention_days,
+            max_blob_mb: (current.max_blob_bytes / (1024 * 1024)) as u32,
+            inline_limit: current.inline_text_limit as u32,
+            rescan: current.rescan_seconds as u32,
+            capture_text: current.capture_text,
+            capture_images: current.capture_images,
+            capture_files: current.capture_files,
+            write_blobs: current.write_blobs,
+            error: None,
+        };
+        self.settings_focus = false;
+        self.recording = false;
+    }
+
+    /// The settings window is gone, however it went: put the global hotkey back.
+    fn settings_closed(&mut self) {
+        self.recording = false;
+        if self.settings_focus {
+            self.settings_focus = false;
+        }
+        crate::apply_hotkey();
+    }
+
+    fn cleanup_closed(&mut self) {
+        self.cleanup.open_bins = false;
+        self.cleanup.open_dupes = false;
+
+        // A closed window drops a confirm dialog, which is the only path that
+        // held the in-flight slot without a background thread behind it. A scan
+        // or a run still owns the slot and releases it on its own result.
+        let bins = self.cleanup.bins_pending.take().is_some();
+        let dupes = self.cleanup.dupes_pending.take().is_some();
+        if bins || dupes {
+            self.cleanup.in_flight = false;
+        }
+    }
+
+    fn edit_options() -> Options {
+        base_options("ClipPlus 编辑")
+            .size(560, 400)
+            .min_size(380, 300)
+            .resizable(true)
+            .always_on_top(true)
+    }
+
+    fn open_editor(&mut self, app: &mut AppControl<'_>, stem: &str, text: String) {
+        self.edit = Some(EditState {
+            stem: stem.to_string(),
+            text,
+            error: None,
+        });
+        self.opened_this_update = true;
+        self.modal = true;
+        app.open_window(edit_window(), Self::edit_options());
+    }
+
+    fn edit_closed(&mut self) {
+        self.edit = None;
+        self.modal = false;
+    }
+
+    // --------------------------------------------------------------- data load
+
+    fn refresh(&mut self, reset_selection: bool) {
+        self.tabs = self.store.machines();
+        if !self.tabs.iter().any(|tab| tab.id == self.tab) {
+            self.tab = None;
+        }
+
+        let chips = ChipFilter {
+            in_app: self.chips.in_app,
+            in_title: self.chips.in_title,
+            kind: self.chips.kind.kind(),
+            since_ms: self.chips.time.since_ms(settings::now_ms()),
+        };
+
+        // Bottom-up: the newest clip is the last row, the one next to the search
+        // box, so this is the reverse of the ranking order the index hands out.
+        let mut items = self
+            .store
+            .query(self.tab.as_deref(), &self.query, &chips, MAX_RESULTS);
+        items.reverse();
+        self.items = items;
+        self.seen_query = self.query.clone();
+        self.needs_refresh = false;
+
+        if reset_selection || self.selected.iter().any(|index| *index >= self.items.len()) {
+            self.selected.clear();
+            self.caret = self.items.len().saturating_sub(1);
+            if !self.items.is_empty() {
+                self.selected.insert(self.caret);
+            }
+            self.anchor = self.caret;
+            self.scroll_to_caret = true;
+        }
+    }
+
+    fn start_thumb_requests(&mut self, stems: Vec<String>) {
+        let Some(tx) = self.thumb_tx.as_ref() else {
+            return;
+        };
+
+        for stem in stems {
+            if self.thumbs.contains_key(&stem) {
+                continue;
+            }
+            if self.thumb_pending.insert(stem.clone()) {
+                let _ = tx.send(stem);
+            }
+        }
+    }
+
+    fn hydrate(&mut self, action: HydrateAction, stems: Vec<String>) {
+        if stems.is_empty() {
+            return;
+        }
+
+        let id = self.generation.wrapping_add(1);
+        self.generation = id;
+        self.loading = true;
+
+        let store = Arc::clone(&self.store);
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+
+        std::thread::spawn(move || {
+            let payload = match action {
+                HydrateAction::Paste | HydrateAction::Edit => store.read_payload(&stems[0]),
+                HydrateAction::Copy => joined_payload(&store, &stems),
+            };
+
+            let _ = tx.send(Event::Hydrated(Hydrated {
+                id,
+                action,
+                stems,
+                payload,
+            }));
+            wake(&waker);
+        });
+    }
+
+    // ------------------------------------------------------------------ events
+
+    fn handle_event(&mut self, event: Event, app: &mut AppControl<'_>) {
+        match event {
+            Event::Platform(crate::platform::PlatformEvent::Hotkey) => {
+                // While the editor is up the popup is deliberately held below it;
+                // toggling it would leave the editor orphaned.
+                if self.edit.is_some() {
+                    return;
+                }
+                if self.popup_open {
+                    if hotkey_keys_held() {
+                        self.begin_hotkey_hide();
+                    } else {
+                        self.close_popup(app);
+                    }
+                } else {
+                    self.open_popup(app);
+                }
+            }
+            Event::Platform(crate::platform::PlatformEvent::TrayToggle) => {
+                if self.edit.is_some() {
+                    return;
+                }
+                if self.popup_open {
+                    self.close_popup(app);
+                } else {
+                    self.open_popup(app);
+                }
+            }
+            Event::Platform(crate::platform::PlatformEvent::TraySettings) => {
+                // The editor is modal to the popup; a settings window raised
+                // above it would leave two unrelated modals on screen.
+                if self.edit.is_some() {
+                    return;
+                }
+                if self.popup_open {
+                    self.close_popup(app);
+                }
+                self.open_settings(app);
+            }
+            Event::Platform(crate::platform::PlatformEvent::Quit) => {
+                self.begin_close_popup();
+                app.close_window(settings_window());
+                app.close_window(cleanup_window());
+                app.close_window(edit_window());
+                crate::platform::request_quit();
+                app.quit();
+            }
+            Event::Platform(crate::platform::PlatformEvent::Foreground(pid)) => {
+                if self.popup_open
+                    && pid != std::process::id()
+                    && !self.modal
+                    && settings::now_ms() - self.shown_at >= SHOW_GRACE_MS
+                {
+                    self.close_popup(app);
+                }
+            }
+            Event::KeyReleased(epoch) => {
+                if self.popup_open && epoch == self.popup_epoch {
+                    self.close_popup(app);
+                }
+            }
+            Event::Thumb(result) => self.finish_thumb(result),
+            Event::Hydrated(done) => self.finish_hydrated(done, app),
+            Event::Usage(scan) => {
+                // Not gated on the window: the scan is started by the settings
+                // button in the same frame that asks for the window, so it can
+                // finish before CPUI has created it.
+                self.cleanup.usage_running = false;
+                self.cleanup.usage = usage_lines(&scan);
+            }
+            Event::Bins(preview) => {
+                self.cleanup.bins_loading = false;
+                if !app.windows().contains(&cleanup_window()) {
+                    self.cleanup.in_flight = false;
+                    return;
+                }
+                if preview.scan.doomed.is_empty() {
+                    self.cleanup.in_flight = false;
+                    let mut text = "没有可清理的 .bin 大条目。".to_string();
+                    if preview.scan.skipped_live_month > 0 {
+                        text.push_str(&format!(
+                            "\n（另跳过 {} 条别机当月的）",
+                            preview.scan.skipped_live_month
+                        ));
+                    }
+                    self.cleanup.status = text;
+                } else {
+                    self.cleanup.bins_pending = Some(preview);
+                    self.cleanup.open_bins = true;
+                }
+            }
+            Event::BinsDone(report) => {
+                self.cleanup.in_flight = false;
+                self.cleanup.bins_loading = false;
+                self.cleanup.status = report;
+                if app.windows().contains(&cleanup_window()) {
+                    self.start_usage();
+                }
+            }
+            Event::Dupes(scan) => {
+                self.cleanup.dupes_loading = false;
+                if !app.windows().contains(&cleanup_window()) {
+                    self.cleanup.in_flight = false;
+                    return;
+                }
+                if scan.doomed.is_empty() {
+                    self.cleanup.in_flight = false;
+                    self.cleanup.status = "没有发现重复文本。".to_string();
+                } else {
+                    self.cleanup.dupes_pending = Some(scan);
+                    self.cleanup.open_dupes = true;
+                }
+            }
+            Event::DupesDone(report) => {
+                self.cleanup.in_flight = false;
+                self.cleanup.dupes_loading = false;
+                self.cleanup.status = report;
+                if app.windows().contains(&cleanup_window()) {
+                    self.start_usage();
+                }
+            }
+        }
+    }
+
+    /// A hotkey that means "put the popup away" usually has its own keys still
+    /// down. Wait for the release, then let `Event::KeyReleased` close it.
+    fn begin_hotkey_hide(&mut self) {
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+        let epoch = self.popup_epoch;
+        std::thread::spawn(move || {
+            let deadline = settings::now_ms() + HOTKEY_RELEASE_WAIT_MS;
+            while settings::now_ms() < deadline && hotkey_keys_held() {
+                std::thread::sleep(Duration::from_millis(HOTKEY_POLL_MS));
+            }
+            let _ = tx.send(Event::KeyReleased(epoch));
+            wake(&waker);
+        });
+    }
+
+    fn finish_thumb(&mut self, result: ThumbResult) {
+        let Some(bitmap) =
+            Bitmap::from_rgba(result.width as u32, result.height as u32, result.rgba)
+        else {
+            // Keep the pending mark: every retry would fail the same way, and
+            // the row stays on its placeholder instead of re-asking each frame.
+            log::warn(&format!("thumbnail bitmap for {} failed", result.stem));
+            return;
+        };
+
+        self.thumb_pending.remove(&result.stem);
+        self.thumb_order.retain(|stem| stem != &result.stem);
+        self.thumbs.insert(result.stem.clone(), bitmap);
+        self.thumb_order.push_back(result.stem);
+
+        while self.thumb_order.len() > THUMB_CACHE_CAP {
+            let Some(oldest) = self.thumb_order.pop_front() else {
+                break;
+            };
+            self.thumbs.remove(&oldest);
+        }
+    }
+
+    fn finish_hydrated(&mut self, done: Hydrated, app: &mut AppControl<'_>) {
+        if done.id != self.generation {
+            log::info("a superseded hydration finished; dropped");
+            return;
+        }
+        self.loading = false;
+
+        match done.action {
+            HydrateAction::Paste => match done.payload {
+                Some(payload) => {
+                    self.pending_paste = Some(payload);
+                    self.close_popup(app);
+                }
+                None => log::warn(&format!(
+                    "nothing pasteable for {}; keeping the popup open",
+                    done.stems.join(", ")
+                )),
+            },
+            HydrateAction::Copy => match done.payload {
+                Some(payload) => {
+                    if crate::clipboard::write(&payload) {
+                        log::info(&format!(
+                            "copied {} clip(s) from the history list",
+                            done.stems.len()
+                        ));
+                        self.close_popup(app);
+                    } else {
+                        log::warn("clipboard write failed; keeping the popup open");
+                    }
+                }
+                None => log::warn(&format!("nothing copyable for {}", done.stems.join(", "))),
+            },
+            HydrateAction::Edit => match done.payload {
+                Some(ClipPayload::Text(text)) => {
+                    let stem = done.stems[0].clone();
+                    self.open_editor(app, &stem, text);
+                }
+                Some(_) => log::warn("edit is text-only; refusing a non-text payload"),
+                None => log::warn(&format!("nothing editable for {}", done.stems.join(", "))),
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- selection
+
+    fn move_caret(&mut self, delta: isize, extend: bool) {
+        let count = self.items.len();
+        if count == 0 {
+            return;
+        }
+
+        let next = (self.caret as isize + delta).clamp(0, count as isize - 1) as usize;
+        if extend {
+            let first = self.anchor.min(next);
+            let last = self.anchor.max(next);
+            self.selected.clear();
+            self.selected.extend(first..=last);
+        } else {
+            self.selected.clear();
+            self.selected.insert(next);
+            self.anchor = next;
+        }
+
+        self.caret = next;
+        self.scroll_to_caret = true;
+        self.list_focused = true;
+    }
+
+    fn select_all(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected.clear();
+        self.selected.extend(0..self.items.len());
+        self.list_focused = true;
+    }
+
+    fn select_row(&mut self, row: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let row = row.min(self.items.len() - 1);
+        self.selected.clear();
+        self.selected.insert(row);
+        self.caret = row;
+        self.anchor = row;
+        self.scroll_to_caret = true;
+    }
+
+    fn toggle_pin(&mut self) {
+        let Some(summary) = self.items.get(self.caret) else {
+            return;
+        };
+        let stem = summary.stem.clone();
+        let pinned = summary.pinned;
+
+        if !self.store.set_pinned(&stem, !pinned) {
+            return;
+        }
+
+        self.refresh(false);
+        if let Some(position) = self.items.iter().position(|item| item.stem == stem) {
+            self.select_row(position);
+        }
+    }
+
+    fn selected_stems(&self) -> Vec<String> {
+        self.selected
+            .iter()
+            .filter_map(|index| self.items.get(*index))
+            .map(|item| item.stem.clone())
+            .collect()
+    }
+
+    fn ask_delete(&mut self, ui: &mut Ui<'_>) {
+        let mut stems = self.selected_stems();
+        if stems.is_empty() {
+            if let Some(item) = self.items.get(self.caret) {
+                stems.push(item.stem.clone());
+            }
+        }
+        if stems.is_empty() {
+            return;
+        }
+        self.delete_stems = stems;
+        ui.open_dialog("delete");
+    }
+
+    fn apply_action(&mut self, action: Action, ui: &mut Ui<'_>) {
+        match action {
+            Action::Paste => {
+                let Some(summary) = self.items.get(self.caret).cloned() else {
+                    return;
+                };
+                if summary.has_blob {
+                    self.hydrate(HydrateAction::Paste, vec![summary.stem]);
+                } else if let Some(payload) = self.store.read_payload(&summary.stem) {
+                    self.paste_now(ui, &payload);
+                } else {
+                    log::warn(&format!("nothing pasteable for {}", summary.stem));
+                }
+            }
+            Action::Copy => {
+                let stems = {
+                    let selected = self.selected_stems();
+                    if selected.is_empty() {
+                        self.items
+                            .get(self.caret)
+                            .map(|item| vec![item.stem.clone()])
+                            .unwrap_or_default()
+                    } else {
+                        selected
+                    }
+                };
+                if stems.is_empty() {
+                    return;
+                }
+
+                let any_blob = stems.iter().any(|stem| {
+                    self.items
+                        .iter()
+                        .find(|item| &item.stem == stem)
+                        .is_some_and(|item| item.has_blob)
+                });
+
+                if any_blob {
+                    self.hydrate(HydrateAction::Copy, stems);
+                    return;
+                }
+
+                if let Some(payload) = joined_payload(&self.store, &stems) {
+                    if crate::clipboard::write(&payload) {
+                        log::info(&format!(
+                            "copied {} clip(s) from the history list",
+                            stems.len()
+                        ));
+                        self.close_popup_ui(ui);
+                    } else {
+                        log::warn("clipboard write failed; keeping the popup open");
+                    }
+                }
+            }
+            Action::Edit => {
+                let row = self.menu_row.unwrap_or(self.caret);
+                let Some(summary) = self.items.get(row).cloned() else {
+                    return;
+                };
+                if !self.store.can_edit(&summary.stem) {
+                    return;
+                }
+                if summary.has_blob {
+                    self.hydrate(HydrateAction::Edit, vec![summary.stem]);
+                } else if let Some(payload) = self.store.read_payload(&summary.stem) {
+                    if let ClipPayload::Text(text) = payload {
+                        let stem = summary.stem.clone();
+                        self.open_editor_ui(ui, &stem, text);
+                    }
+                } else {
+                    log::warn(&format!("nothing editable for {}", summary.stem));
+                }
+            }
+            Action::Pin => self.toggle_pin(),
+            Action::Delete => self.ask_delete(ui),
+            Action::SelectAll => self.select_all(),
+            Action::Help => ui.open_dialog("help"),
+        }
+    }
+
+    fn paste_now(&mut self, ui: &mut Ui<'_>, payload: &ClipPayload) {
+        self.pending_paste = Some(payload.clone());
+        self.close_popup_ui(ui);
+    }
+
+    fn close_popup_ui(&mut self, ui: &mut Ui<'_>) {
+        self.begin_close_popup();
+        ui.close_window();
+    }
+
+    fn open_editor_ui(&mut self, ui: &mut Ui<'_>, stem: &str, text: String) {
+        self.edit = Some(EditState {
+            stem: stem.to_string(),
+            text,
+            error: None,
+        });
+        self.opened_this_update = true;
+        self.modal = true;
+        ui.open_window(edit_window(), Self::edit_options());
+    }
+}
+
+impl App for Desktop {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(app.waker());
+        self.start_platform();
+
+        while let Ok(event) = self.events.try_recv() {
+            self.handle_event(event, app);
+        }
+
+        // A paste waits until the popup is really gone: CPUI closes a window at
+        // the end of the frame, and injecting while it is still topmost can put
+        // the keystroke back into the popup itself.
+        if !self.popup_open && !app.windows().contains(&popup_window()) {
+            if let Some(payload) = self.pending_paste.take() {
+                crate::paste::paste_back(self.target, &payload);
+            }
+        }
+
+        // Windows can close behind our back (Alt+F4, an OS shutdown). Reconcile
+        // the state the app tracks against what CPUI actually has open. A window
+        // opened during this update is still only a request in the control list,
+        // so this pass waits for the next update rather than closing what it
+        // just opened.
+        if !std::mem::take(&mut self.opened_this_update) {
+            if self.popup_open && !app.windows().contains(&popup_window()) {
+                self.begin_close_popup();
+            }
+            if self.settings_seen && !app.windows().contains(&settings_window()) {
+                self.settings_seen = false;
+                self.settings_closed();
+            }
+            if self.cleanup_seen && !app.windows().contains(&cleanup_window()) {
+                self.cleanup_seen = false;
+                self.cleanup_closed();
+            }
+            if self.edit.is_some() && !app.windows().contains(&edit_window()) {
+                self.edit_closed();
+            }
+        }
+    }
+
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == popup_window() {
+            self.begin_close_popup();
+        } else if window == settings_window() {
+            self.settings_seen = false;
+            self.settings_closed();
+        } else if window == cleanup_window() {
+            self.cleanup_seen = false;
+            self.cleanup_closed();
+        } else if window == edit_window() {
+            self.edit_closed();
+        }
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let window = ui.window();
+        if window == popup_window() {
+            self.popup_ui(ui);
+        } else if window == settings_window() {
+            self.settings_ui(ui);
+        } else if window == cleanup_window() {
+            self.cleanup_ui(ui);
+        } else if window == edit_window() {
+            self.edit_ui(ui);
+        }
+    }
+}
+
+// -------------------------------------------------------------------- helpers
+
+fn wake(slot: &Arc<Mutex<Option<Waker>>>) {
+    if let Some(waker) = slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        waker.wake();
+    }
+}
+
+fn hotkey_keys_held() -> bool {
+    let Some(hotkey) =
+        crate::current_settings().and_then(|settings| settings::parse_hotkey(&settings.hotkey))
+    else {
+        return false;
+    };
+
+    let mut keys: Vec<i32> = Vec::new();
+    if hotkey.modifiers & win::MOD_ALT != 0 {
+        keys.push(win::VK_MENU);
+    }
+    if hotkey.modifiers & win::MOD_CONTROL != 0 {
+        keys.push(win::VK_CONTROL as i32);
+    }
+    if hotkey.modifiers & win::MOD_SHIFT != 0 {
+        keys.push(win::VK_SHIFT);
+    }
+    if hotkey.modifiers & win::MOD_WIN != 0 {
+        keys.push(win::VK_LWIN);
+        keys.push(win::VK_RWIN);
+    }
+
+    keys.iter().any(|vk| win::key_held(*vk)) || win::key_held(hotkey.vk as i32)
+}
+
+fn joined_payload(store: &Store, stems: &[String]) -> Option<ClipPayload> {
+    let mut payloads = Vec::with_capacity(stems.len());
+    for stem in stems {
+        match store.read_payload(stem) {
+            Some(payload) => payloads.push(payload),
+            None => log::warn(&format!("nothing copyable for {stem}")),
+        }
+    }
+
+    let images = payloads
+        .iter()
+        .filter(|payload| matches!(payload, ClipPayload::Image(_)))
+        .count();
+
+    if images > 0 && payloads.len() > 1 {
+        log::warn(&format!("{images} image(s) left out of a multi-clip copy"));
+    }
+
+    let joined = crate::clip::join_payloads(payloads);
+    if joined.is_none() {
+        log::warn("nothing copyable in that selection");
+    }
+    joined
+}
+
+/// Pixels per logical pixel at `point`, with the old build's sanity floor.
+fn monitor_scale(x: i32, y: i32) -> f64 {
+    let scale = win::dpi_at(win::POINT { x, y }) as f64 / 96.0;
+    if scale > 0.5 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Pulls a remembered physical position back onto the work area it belongs to,
+/// using the logical size the popup is about to open at.
+fn clamp_position(position: (i32, i32), size: (i32, i32)) -> (i32, i32) {
+    let scale = monitor_scale(position.0, position.1);
+    let anchor = win::POINT {
+        x: position.0,
+        y: position.1,
+    };
+    let area = win::work_area_at(anchor);
+    let width = (size.0 as f64 * scale).round() as i32;
+    let height = (size.1 as f64 * scale).round() as i32;
+
+    (
+        position
+            .0
+            .clamp(area.left, (area.right - width).max(area.left)),
+        position
+            .1
+            .clamp(area.top, (area.bottom - height).max(area.top)),
+    )
+}
+
+/// Where the popup opens the first time: centred on the monitor the cursor is
+/// on, the way the Win32 popup did.
+fn centered_on_cursor(width: f32, height: f32) -> (i32, i32) {
+    let cursor = win::cursor_position();
+    let area = win::work_area_at(cursor);
+    let scale = monitor_scale(cursor.x, cursor.y);
+    let width = (width as f64 * scale).round() as i32;
+    let height = (height as f64 * scale).round() as i32;
+
+    let x = area.left + ((area.right - area.left - width) / 2).max(0);
+    let y = area.top + ((area.bottom - area.top - height) / 2).max(0);
+    (
+        (x as f64 / scale).round() as i32,
+        (y as f64 / scale).round() as i32,
+    )
+}
+
+/// The panel, one line per fact: the machines first, then everything that looks
+/// wrong, then the totals. Verbatim from the Win32 cleanup window.
+pub(super) fn usage_lines(scan: &UsageScan) -> Vec<String> {
+    let now_year = settings::current_year();
+    let mut lines: Vec<String> = Vec::new();
+
+    for machine in &scan.machines {
+        let name = if machine.local {
+            format!("{}（本机）", machine.machine)
+        } else {
+            machine.machine.clone()
+        };
+
+        lines.push(format!(
+            "{name} · {} 库 · {}（图片 {} / 长文本 {}）· {} 条 · 最新 {}",
+            machine.dbs,
+            human_bytes(machine.db_bytes + machine.blob_bytes),
+            human_bytes(machine.image_bytes),
+            human_bytes(machine.text_bytes),
+            machine.rows,
+            time_text(machine.newest_clip_ms, now_year),
+        ));
+    }
+
+    if scan.machines.is_empty() {
+        lines.push("这个目录里还没有任何记录。".to_string());
+    }
+
+    for machine in &scan.machines {
+        for sidecar in &machine.sidecars {
+            lines.push(format!(
+                "⚠ {} 里留着 {}：数据库写到一半，或者同步卡在中间",
+                machine.machine, sidecar
+            ));
+        }
+
+        for reason in &machine.unreadable {
+            lines.push(format!(
+                "⚠ {}/{} 读不出来，可能还在上传",
+                machine.machine, reason
+            ));
+        }
+
+        if machine.missing_blobs > 0 {
+            lines.push(format!(
+                "⚠ {} 有 {} 条记录找不到 .bin（网盘没同步下来？）",
+                machine.machine, machine.missing_blobs
+            ));
+        }
+
+        if machine.orphan_blobs > 0 {
+            lines.push(format!(
+                "· {} 有 {} 个 .bin 没有记录引用，白占 {}",
+                machine.machine,
+                machine.orphan_blobs,
+                human_bytes(machine.orphan_bytes)
+            ));
+        }
+
+        if machine.tombstones > 0 {
+            lines.push(format!(
+                "· {} 有 {} 个删除标记，等它自己收走",
+                machine.machine, machine.tombstones
+            ));
+        }
+    }
+
+    if scan.local_only {
+        lines.push(format!(
+            "⚠ 没找到网盘目录，历史只在本机：{}",
+            scan.root.display()
+        ));
+    } else if !scan.root_exists {
+        lines.push(format!("⚠ 历史目录还不存在：{}", scan.root.display()));
+    }
+
+    lines.push(format!(
+        "合计 {}（库 {} + .bin {}）· 统计于 {} · 上次全量重扫 {}",
+        human_bytes(scan.db_bytes + scan.blob_bytes),
+        human_bytes(scan.db_bytes),
+        human_bytes(scan.blob_bytes),
+        time_text(Some(settings::now_ms()), now_year),
+        time_text(scan.last_scan_ms, now_year),
+    ));
+
+    lines
+}
+
+fn time_text(at: Option<i64>, now_year: u16) -> String {
+    match at {
+        Some(at) => crate::index::format_when(at, now_year),
+        None => "—".to_string(),
+    }
+}
+
+pub(super) fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub(super) fn hotkey_text(shortcut: cpui::Shortcut) -> Option<String> {
+    let mut modifiers = 0;
+    if shortcut.mods.ctrl {
+        modifiers |= win::MOD_CONTROL;
+    }
+    if shortcut.mods.alt {
+        modifiers |= win::MOD_ALT;
+    }
+    if shortcut.mods.shift {
+        modifiers |= win::MOD_SHIFT;
+    }
+    // winit drops the Windows key from `Mods`; read it from the keyboard instead.
+    if shortcut.mods.cmd || win::key_held(win::VK_LWIN) || win::key_held(win::VK_RWIN) {
+        modifiers |= win::MOD_WIN;
+    }
+
+    let vk = match shortcut.key {
+        cpui::KeyCode::Char(c) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u32,
+        cpui::KeyCode::Named(cpui::Key::F1) => 0x70,
+        cpui::KeyCode::Named(cpui::Key::F2) => 0x71,
+        cpui::KeyCode::Named(cpui::Key::F3) => 0x72,
+        cpui::KeyCode::Named(cpui::Key::F4) => 0x73,
+        cpui::KeyCode::Named(cpui::Key::F5) => 0x74,
+        cpui::KeyCode::Named(cpui::Key::F6) => 0x75,
+        cpui::KeyCode::Named(cpui::Key::F7) => 0x76,
+        cpui::KeyCode::Named(cpui::Key::F8) => 0x77,
+        cpui::KeyCode::Named(cpui::Key::F9) => 0x78,
+        cpui::KeyCode::Named(cpui::Key::F10) => 0x79,
+        cpui::KeyCode::Named(cpui::Key::F11) => 0x7A,
+        cpui::KeyCode::Named(cpui::Key::F12) => 0x7B,
+        _ => return None,
+    };
+
+    settings::Hotkey::new(modifiers, vk).map(|hotkey| hotkey.text())
+}
+
+/// True for Ctrl/Cmd plus `key`, read from the raw shortcut list rather than
+/// `shortcut_pressed`: a focused text input would otherwise claim Ctrl+A and
+/// Ctrl+C before the list sees them.
+pub(super) fn command_key(ui: &Ui<'_>, key: char) -> bool {
+    ui.input().command
+        && ui.input().shortcuts.iter().any(|shortcut| {
+            matches!(shortcut.key, cpui::KeyCode::Char(found) if found == key)
+                && shortcut.mods.ctrl
+                && !shortcut.mods.alt
+        })
+}

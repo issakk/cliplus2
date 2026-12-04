@@ -13,5 +13,6 @@ desktop.ini
 *.log
 
 ## Agent workspace
+.pi/
 .zcode/
 skills-lock.json

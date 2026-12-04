@@ -1,22 +1,20 @@
 #![windows_subsystem = "windows"]
 
 mod autostart;
-mod cleanup_window;
 mod clip;
 mod clipboard;
-mod edit_window;
+mod desktop;
 mod index;
 mod log;
 mod paste;
 mod platform;
-mod popup;
-mod tray;
 mod settings;
-mod settings_window;
 mod store;
 mod thumb;
+mod tray;
 mod win;
 
+use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Deliberately unchanged since the previous build, which used the same name: an
@@ -59,6 +57,10 @@ fn main() {
         return;
     }
 
+    // CPUI paints its own dark widgets, but the tray menu is still the shell's;
+    // asking the process for dark menus is what the old build got from this too.
+    win::allow_dark_mode();
+
     // Only now that we know we are the single running instance: building the
     // store walks the whole history folder, which would be wasted work for a
     // second launch that is about to exit.
@@ -83,49 +85,24 @@ fn main() {
     // every filesystem event, and `let _ =` would drop it right here.
     let _watcher = store.start_watcher();
 
-    // Before the first control is created: a window keeps the theme it was made
-    // with, so this has to come first to matter. Undocumented and best-effort,
-    // see `win::allow_dark_mode` — the popup's scrollbar is the visible part.
-    win::allow_dark_mode();
+    // The platform thread owns the hotkey, the clipboard listener and the tray.
+    // It reaches the UI through this queue. `Desktop::update` starts it on the
+    // first pass, after CPUI has created its event loop and set DPI awareness.
+    let (events_tx, events_rx) = channel();
+    let app = desktop::Desktop::new(Arc::clone(&store), events_rx, events_tx);
 
-    // Built once at startup so the first hotkey press has no window-creation
-    // latency in front of it.
-    if !popup::create(Arc::clone(&store)) {
-        log::error("popup could not be created; the hotkey will do nothing");
+    log::info("entering CPUI event loop");
+    let result = cpui::run_in_background(desktop::app_options(), app);
+    if result.is_err() {
+        // The event loop never started, so the platform thread is still waiting
+        // for its own quit message.
+        platform::request_quit();
     }
-
-    win::set_per_monitor_dpi_aware();
-
-    if !settings_window::create() {
-        log::error("settings window could not be created; the tray entry will do nothing");
-    }
-
-    if !cleanup_window::create() {
-        log::error("cleanup window could not be created; the settings 清理 button will do nothing");
-    }
-
-    if !edit_window::create() {
-        log::error("edit window could not be created; the row menu 编辑 entry will do nothing");
-    }
-
-    // Hotkey, clipboard capture and the tray live on the platform thread: the
-    // main thread only runs the UI windows and pumps their messages. The sink
-    // turns platform events into window messages for the windows above, which
-    // keeps every window touched from the thread that created it.
-    platform::start(Box::new(|event| match event {
-        platform::PlatformEvent::Hotkey | platform::PlatformEvent::TrayToggle => {
-            popup::request_toggle();
-        }
-        platform::PlatformEvent::TraySettings => {
-            settings_window::request_show();
-        }
-        platform::PlatformEvent::Quit => platform::request_quit(),
-    }));
-
-    log::info("entering message loop");
-    win::run_message_loop();
-
     platform::shutdown();
+
+    if let Err(err) = result {
+        log::error(&format!("CPUI event loop ended with an error: {err}"));
+    }
     log::info("=== ClipPlus stopping ===");
 }
 
@@ -134,10 +111,9 @@ pub fn current_settings() -> Option<settings::Settings> {
     SETTINGS.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// The store handle for threads outside main — the cleanup window's background
-/// scans and runs. `None` only before startup has finished, in which case the
-/// caller has nothing to work on anyway.
-pub fn store() -> Option<std::sync::Arc<store::Store>> {
+/// The store handle for the capture worker and other threads outside main.
+/// `None` only before startup has finished.
+pub fn store() -> Option<Arc<store::Store>> {
     STORE.get().cloned()
 }
 
@@ -155,9 +131,10 @@ pub fn set_settings(updated: settings::Settings) {
 /// copy of the current settings with only the fields it shows replaced — so a drag
 /// and a settings save cannot lose each other's work.
 ///
-/// `size` is in logical pixels at 96 DPI, the units the popup's own constants are
-/// written in, so a monitor with another scale gets the size it would have had
-/// rather than the one measured on the display it was stretched on.
+/// `position` is in the physical pixels Windows reports, `size` in logical
+/// pixels at 96 DPI — the units the popup's own constants are written in, so a
+/// monitor with another scale gets the size it would have had rather than the
+/// one measured on the display it was stretched on.
 pub fn remember_popup_layout(position: (i32, i32), size: (i32, i32)) {
     let Some(mut settings) = current_settings() else {
         return;
