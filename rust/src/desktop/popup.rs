@@ -6,13 +6,22 @@ use cpui::{Color, Key, Rect, Ui};
 
 use super::{
     command_key, Action, Desktop, HELP_TEXT, HINT_WHEN_EMPTY, KIND_OPTIONS, LOADING_HINT,
-    ROW_HEIGHT, TIME_OPTIONS,
+    ROW_HEIGHT, TIME_OPTIONS, UI_FONT_SIZE,
 };
 use crate::clip::ClipKind;
 use crate::log;
 
 impl Desktop {
     pub(super) fn popup_ui(&mut self, ui: &mut Ui<'_>) {
+        let focus_search = std::mem::take(&mut self.popup_search_focus_pending);
+        if std::mem::take(&mut self.popup_focus_pending) || focus_search {
+            // A hotkey can summon a window into the foreground of another app;
+            // winit's create is not dependable about activation there. The same
+            // call brings the popup back after its editor closes.
+            ui.focus_window();
+            super::take_foreground("ClipPlus");
+        }
+
         // Remembered every frame; `begin_close_popup` writes the last pair to
         // settings when the window actually goes away.
         if let Some((x, y)) = ui.window_position() {
@@ -28,12 +37,32 @@ impl Desktop {
         let (width, height) = ui.window_size();
         self.popup_size = Some((width.round() as i32, height.round() as i32));
 
+        // The Win32 popup wrote the layout when a move or stretch ended, not
+        // when a row was clicked. Compare the release layout with the one from
+        // the press so only a real move or resize is persisted.
+        let layout = match (self.popup_position, self.popup_size) {
+            (Some(position), Some(size)) => Some((position, size)),
+            _ => None,
+        };
+        if ui.input().pressed {
+            self.popup_press_layout = layout;
+        }
+        if ui.input().released {
+            if let (Some(before), Some(after)) = (self.popup_press_layout.take(), layout) {
+                if before != after {
+                    crate::remember_popup_layout(after.0, after.1);
+                }
+            }
+        }
+
         if self.needs_refresh || self.query != self.seen_query {
             self.refresh(true);
         }
 
         let help_open = ui.is_dialog_open("help");
-        let dialog_open = help_open || ui.is_dialog_open("delete");
+        let delete_open = ui.is_dialog_open("delete");
+        let dialog_open = help_open || delete_open;
+        self.popup_dialog_open = dialog_open;
         let composing = !ui.input().preedit.is_empty();
         let (shift, command) = (ui.input().shift, ui.input().command);
 
@@ -67,7 +96,10 @@ impl Desktop {
                 if command_key(ui, 'p') {
                     action = Some(Action::Pin);
                 }
-                if command_key(ui, 'c') && self.list_focused {
+                // As in the Win32 popup, Ctrl+C means the selected records even
+                // while the search box has the caret; Ctrl+A is the one that
+                // stays with the text there.
+                if command_key(ui, 'c') {
                     action = Some(Action::Copy);
                 }
                 if command_key(ui, 'e') {
@@ -85,15 +117,19 @@ impl Desktop {
 
                 // The list's IME canvas claims editing keys but has no text of
                 // its own; keep Backspace and Space working on the query the
-                // way they did when the search box held the keyboard.
+                // way the Win32 list forwarded its WM_CHAR. Printable input is
+                // appended where the search box is declared.
                 if self.list_focused {
-                    if raw_key(ui, Key::Backspace) && self.query.pop().is_some() {
+                    if raw_key(ui, Key::Backspace) {
+                        let _ = self.query.pop();
                         self.needs_refresh = true;
+                        want_search_focus = true;
                         ui.request_repaint();
                     }
                     if raw_key(ui, Key::Space) && ui.input().text.is_empty() {
                         self.query.push(' ');
                         self.needs_refresh = true;
+                        want_search_focus = true;
                         ui.request_repaint();
                     }
                 }
@@ -104,16 +140,68 @@ impl Desktop {
         let pad = 10.0;
         let gap = 6.0;
         let band = theme.control_height;
-        let available = (height - pad * 2.0 - band * 2.0 - gap * 2.0).max(ROW_HEIGHT);
-        // A little over the real row height, so a short list keeps its newest
-        // row on the bottom edge instead of clipping the oldest one.
-        const ROW_EST: f32 = 48.0;
+        // The row grows with the system text size, not just DPI: two lines at a
+        // larger font do not fit the 96-DPI 46 any more. `List` adds the same
+        // font growth again to the height it is given, so estimate the painted
+        // height for the list math and the thumbnail.
+        let row_extra = theme.font_size - UI_FONT_SIZE;
+        let row_height = (band * 1.45).max(ROW_HEIGHT);
+        let row_paint = row_height + row_extra;
+        // A little over the row, so a short list keeps its newest row on the
+        // bottom edge instead of clipping the oldest one.
+        let row_step = row_paint + 2.0;
+        let available = (height - pad * 2.0 - band * 2.0 - gap * 2.0).max(row_height);
         let list_height = if self.items.is_empty() {
             available
         } else {
-            ((self.items.len() as f32) * ROW_EST).min(available)
+            ((self.items.len() as f32) * row_step).min(available)
         };
-        self.visible_rows = ((list_height / ROW_EST).floor() as usize).max(1);
+        self.visible_rows = ((list_height / row_step).floor() as usize).max(1);
+        let thumb = (row_paint * 0.74).min(64.0);
+        // The two dropdowns show the chosen value in their label; the widest
+        // (时间:近30天) has to fit at the system's text size too.
+        let kind_width = (theme.font_size * 7.2).max(112.0);
+        let time_width = (theme.font_size * 7.8).max(124.0);
+
+        // The bottom row has two checkboxes, two dropdowns and the `?` beside
+        // the search box. At a larger system text size they stop fitting the
+        // width the popup was remembered at; grow it (never past the work area)
+        // rather than clip a control. The estimate is only for the row, the
+        // search box takes what is left.
+        let wanted_width = (pad * 2.0
+            + 2.0 * (theme.font_size * 2.0 + 32.0)
+            + kind_width
+            + time_width
+            + band
+            + gap * 6.0
+            + 120.0)
+            .max(super::POPUP_MIN_WIDTH);
+        if let Some((x, y)) = ui.window_position() {
+            let scale = ui.scale_factor() as f64;
+            let anchor = crate::win::POINT {
+                x: (x as f64 * scale).round() as i32,
+                y: (y as f64 * scale).round() as i32,
+            };
+            let area = crate::win::work_area_at(anchor);
+            let max_width = (((area.right - area.left) as f64) / scale).floor() as f32;
+            // Whole logical pixels, with a little slack: the platform rounds
+            // the size in physical pixels, and a fraction would ask again every
+            // frame.
+            let target = wanted_width
+                .min(max_width)
+                .max(super::POPUP_MIN_WIDTH)
+                .ceil();
+            if width + 2.0 < target {
+                ui.set_window_size(target, height);
+                // Keep the grown window on the monitor it was left on.
+                let left = (area.left as f64 / scale) as f32;
+                let right = (area.right as f64 / scale) as f32;
+                let nx = x.clamp(left, (right - target).max(left));
+                if (nx - x).abs() > 2.0 {
+                    ui.set_window_position(nx, y);
+                }
+            }
+        }
 
         let (background, accent, muted, warning) =
             (theme.background, theme.accent, theme.muted, theme.warning);
@@ -135,6 +223,7 @@ impl Desktop {
         let mut other_focus = false;
         let mut menu_alive = false;
         let mut want_list_focus = false;
+        let mut want_search_focus = focus_search;
         let mut list_focus_response = None;
         let mut thumb_requests: Vec<String> = Vec::new();
 
@@ -142,8 +231,7 @@ impl Desktop {
         let thumbs = &self.thumbs;
         let selected = &self.selected;
         let menu_row = self.menu_row;
-        let loading = self.loading;
-        let caret = self.caret;
+        let loading_stems = &self.loading_stems;
         let store = Arc::clone(&self.store);
 
         ui.column()
@@ -160,7 +248,7 @@ impl Desktop {
                 } else {
                     let list = ui
                         .list(items.len())
-                        .row_height(ROW_HEIGHT)
+                        .row_height(row_height)
                         .h(list_height)
                         .stick_to_end()
                         .show(|ui, row| {
@@ -183,12 +271,12 @@ impl Desktop {
                                 .children_with_response(|ui| {
                                     if data.kind == ClipKind::Image {
                                         if let Some(bitmap) = thumbs.get(&data.stem) {
-                                            ui.image(bitmap).size(34, 34);
+                                            ui.image(bitmap).size(thumb, thumb);
                                         } else {
                                             thumb_requests.push(data.stem.clone());
-                                            ui.canvas(34, 34).paint(|p| {
+                                            ui.canvas(thumb, thumb).paint(|p| {
                                                 p.rounded(
-                                                    Rect::new(0.0, 0.0, 34.0, 34.0),
+                                                    Rect::new(0.0, 0.0, thumb, thumb),
                                                     4.0,
                                                     muted,
                                                 );
@@ -197,8 +285,10 @@ impl Desktop {
                                     }
 
                                     ui.column().w_fill().gap(1.0).children(|ui| {
-                                        if loading && row == caret {
-                                            ui.text(LOADING_HINT).text_sm().muted().line_clamp(1);
+                                        if loading_stems.contains(&data.stem) {
+                                            // The preview is what the Win32 row
+                                            // replaced; the source line stays.
+                                            ui.text(LOADING_HINT).muted().line_clamp(1);
                                         } else {
                                             text_runs(
                                                 ui,
@@ -210,17 +300,17 @@ impl Desktop {
                                                 background,
                                                 accent,
                                             );
-                                            text_runs(
-                                                ui,
-                                                &data.meta,
-                                                &data.meta_hits,
-                                                true,
-                                                false,
-                                                warning,
-                                                background,
-                                                accent,
-                                            );
                                         }
+                                        text_runs(
+                                            ui,
+                                            &data.meta,
+                                            &data.meta_hits,
+                                            true,
+                                            false,
+                                            warning,
+                                            background,
+                                            accent,
+                                        );
                                     });
                                 });
 
@@ -309,33 +399,20 @@ impl Desktop {
                     .items_center()
                     .gap(gap)
                     .children(|ui| {
-                        // The list's focus target, and its IME host: after a row
-                        // click the keyboard belongs to the list, and Chinese
-                        // typing starts a composition here before the text lands
-                        // in the query below. Zero-sized, so it only gives the
-                        // candidate window a place near the search box.
-                        list_focus_response = Some(ui.canvas(0, 0).focusable().ime().paint(|_| {}));
-
                         let response = ui.checkbox(&mut self.chips.in_app, "应用").response();
                         if response.changed() {
                             filter_changed = true;
-                        }
-                        if response.clicked() {
-                            other_focus = true;
                         }
 
                         let response = ui.checkbox(&mut self.chips.in_title, "标题").response();
                         if response.changed() {
                             filter_changed = true;
                         }
-                        if response.clicked() {
-                            other_focus = true;
-                        }
 
                         let response = ui
                             .select(&mut self.chips.kind, &KIND_OPTIONS)
                             .small()
-                            .w(92)
+                            .w(kind_width)
                             .response();
                         if response.changed() {
                             filter_changed = true;
@@ -347,7 +424,7 @@ impl Desktop {
                         let response = ui
                             .select(&mut self.chips.time, &TIME_OPTIONS)
                             .small()
-                            .w(96)
+                            .w(time_width)
                             .response();
                         if response.changed() {
                             filter_changed = true;
@@ -355,6 +432,13 @@ impl Desktop {
                         if response.clicked() {
                             other_focus = true;
                         }
+
+                        // The list's focus target, and its IME host: after a row
+                        // click the keyboard belongs to the list, and Chinese
+                        // typing starts a composition here before the text lands
+                        // in the query beside it. Zero-sized, so it only gives
+                        // the candidate window a place by the search box.
+                        list_focus_response = Some(ui.canvas(0, 0).focusable().ime().paint(|_| {}));
 
                         let search = ui
                             .text_input(&mut self.query)
@@ -448,7 +532,11 @@ impl Desktop {
         // or a filter control that is still handling its own popup. The raw key
         // reads above consult this before touching the list.
         if let Some(response) = search_response {
-            if tab_clicked || filter_changed || tab_changed {
+            // A control picked with the pointer hands the keyboard back to the
+            // search box. Reached with Tab, it keeps the keyboard so Space and
+            // the arrow keys keep working on it.
+            let pointer_choice = (filter_changed || tab_changed) && ui.input().pressed;
+            if tab_clicked || pointer_choice {
                 ui.focus(&response);
                 self.search_focused = true;
                 self.list_focused = false;
@@ -476,8 +564,9 @@ impl Desktop {
                 && !menu_open
                 && !composing
             {
-                let rows = ((scroll.abs() / ROW_HEIGHT).round() as isize).max(1);
+                let rows = ((scroll.abs() / row_step).round() as isize).max(1);
                 self.move_caret(if scroll > 0.0 { rows } else { -rows }, false);
+                ui.request_repaint();
             }
 
             if response.submitted() && !composing {
@@ -522,6 +611,10 @@ impl Desktop {
         // The help dialog's close returned focus to the ? button; put it back
         // in the search box, which is where the Win32 popup always kept it.
         if self.help_was_open && !help_open {
+            // The question could have been answered while another app held
+            // the foreground; take it back with the keyboard.
+            ui.focus_window();
+            super::take_foreground("ClipPlus");
             if let Some(response) = search_response {
                 ui.focus(&response);
                 self.search_focused = true;
@@ -529,6 +622,28 @@ impl Desktop {
             }
         }
         self.help_was_open = help_open;
+
+        // A delete confirmation returns the keyboard to the search box too,
+        // as the message box it replaced did.
+        if self.delete_was_open && !delete_open {
+            // Esc or a scrim click dismissed the question; that is a cancel,
+            // and the stems it was about must not linger for the next one.
+            self.delete_stems.clear();
+            ui.focus_window();
+            super::take_foreground("ClipPlus");
+            want_search_focus = true;
+        }
+        self.delete_was_open = delete_open;
+
+        // Typing in the list's half belongs in the query; Backspace and Space
+        // hand the keyboard back the way the Win32 list forwarded its WM_CHAR.
+        if want_search_focus {
+            if let Some(response) = search_response {
+                ui.focus(&response);
+                self.search_focused = true;
+                self.list_focused = false;
+            }
+        }
 
         // A row click moves the keyboard to the list, where Delete and Ctrl+A
         // mean rows, not characters. Typing in that state appended above and
@@ -552,12 +667,15 @@ impl Desktop {
         // or dialog has already claimed it. Only an unclaimed Escape closes the
         // popup; a context menu that is still open is dismissed on its own.
         if !dialog_open && !composing {
-            if ui.key_pressed(Key::Escape) {
+            if menu_open {
+                // Escape belongs to the open row menu first; the popup stays
+                // under it, as it did when Win32 tracked the menu itself.
+                if raw_key(ui, Key::Escape) {
+                    self.menu_row = None;
+                }
+            } else if ui.key_pressed(Key::Escape) {
                 self.close_popup_ui(ui);
                 return;
-            }
-            if menu_open && raw_key(ui, Key::Escape) {
-                self.menu_row = None;
             }
         }
 
@@ -638,10 +756,18 @@ impl Desktop {
     }
 
     fn popup_dialogs(&mut self, ui: &mut Ui<'_>) {
+        // A dialog lives inside the popup, which can be at its three-row
+        // minimum, so its scroll boxes take the window's height, not a fixed one.
+        let window_height = ui.window_size().1;
+        let text_height = (window_height - 150.0).clamp(100.0, 360.0);
+        // The delete question is a few lines; a scroll as tall as the help
+        // box would leave a hole under it.
+        let question_height = text_height.min(200.0);
+
         if ui.is_dialog_open("help") {
             let mut close = false;
             ui.dialog("help").title("ClipPlus 搜索").children(|ui| {
-                ui.scroll().w_fill().h(360).children(|ui| {
+                ui.scroll().w_fill().h(text_height).children(|ui| {
                     ui.text(HELP_TEXT).text_sm();
                 });
                 ui.row().justify_end().children(|ui| {
@@ -662,11 +788,13 @@ impl Desktop {
             let mut confirm = false;
 
             ui.dialog("delete").title("ClipPlus 删除").children(|ui| {
-                ui.text(format!(
-                    "删除选中的 {count} 条记录？\n\n\
-                     同步目录里的记录会一起删掉，其他机器同步之后也会跟着消失，删了找不回来。\n\n\
-                     别的机器当月那份只能先记个「已删」的空标记（一样马上看不见），由那台机器自己清。"
-                ));
+                ui.scroll().w_fill().h(question_height).children(|ui| {
+                    ui.text(format!(
+                        "删除选中的 {count} 条记录？\n\n\
+                         同步目录里的记录会一起删掉，其他机器同步之后也会跟着消失，删了找不回来。\n\n\
+                         别的机器当月那份只能先记个「已删」的空标记（一样马上看不见），由那台机器自己清。"
+                    ));
+                });
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
                     if ui.button("取消").clicked() {
                         cancel = true;

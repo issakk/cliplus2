@@ -29,6 +29,15 @@ impl Desktop {
     }
 
     pub(super) fn cleanup_ui(&mut self, ui: &mut Ui<'_>) {
+        if std::mem::take(&mut self.cleanup_focus_pending) {
+            ui.focus_window();
+            super::take_foreground("ClipPlus 清理");
+        }
+
+        // Whether a question was up when this frame started: Escape that
+        // dismisses it must not also close the window behind it.
+        let had_dialog = ui.is_dialog_open("bins") || ui.is_dialog_open("dupes");
+
         if self.cleanup.open_bins {
             self.cleanup.open_bins = false;
             ui.open_dialog("bins");
@@ -69,7 +78,7 @@ impl Desktop {
             ui.row().gap(8).children(|ui| {
                 if ui
                     .button("重新统计")
-                    .disabled(self.cleanup.usage_running)
+                    .disabled(self.cleanup.usage_running || self.cleanup.in_flight)
                     .clicked()
                 {
                     self.start_usage();
@@ -162,7 +171,8 @@ impl Desktop {
         self.dupes_dialog(ui);
 
         // An open dialog claimed Escape above; with none open it means leave.
-        if !ui.is_dialog_open("bins")
+        if !had_dialog
+            && !ui.is_dialog_open("bins")
             && !ui.is_dialog_open("dupes")
             && ui.key_pressed(cpui::Key::Escape)
         {

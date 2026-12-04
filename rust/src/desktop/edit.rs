@@ -7,6 +7,11 @@ use crate::log;
 
 impl Desktop {
     pub(super) fn edit_ui(&mut self, ui: &mut Ui<'_>) {
+        if std::mem::take(&mut self.edit_focus_pending) {
+            ui.focus_window();
+            super::take_foreground("ClipPlus 编辑");
+        }
+
         let composing = !ui.input().preedit.is_empty();
 
         if !composing {
@@ -24,6 +29,14 @@ impl Desktop {
         }
 
         let theme = ui.theme();
+        // A larger system text size makes the fixed eight rows taller than the
+        // default window; a few fewer rows keep the buttons on screen, and the
+        // field scrolls its own text.
+        let rows = if theme.font_size > super::UI_FONT_SIZE * 1.3 {
+            5
+        } else {
+            8
+        };
         let mut save = false;
         let mut cancel = false;
 
@@ -39,13 +52,14 @@ impl Desktop {
                 }
 
                 ui.text_input(&mut edit.text)
-                    .multiline(10)
+                    .multiline(rows)
                     .w_fill()
                     .autofocus();
 
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text("Ctrl+Enter 保存 · Esc 取消").text_sm().muted();
-                    ui.spacer();
+                ui.spacer();
+                ui.text("Ctrl+Enter 保存 · Esc 取消").text_sm().muted();
+
+                ui.row().w_fill().justify_end().gap(8).children(|ui| {
                     if ui.button("取消").clicked() {
                         cancel = true;
                     }
@@ -68,6 +82,9 @@ impl Desktop {
     fn cancel_edit(&mut self, ui: &mut Ui<'_>) {
         self.edit = None;
         self.modal = false;
+        if self.popup_open {
+            self.popup_search_focus_pending = true;
+        }
         ui.close_window();
     }
 
@@ -83,6 +100,9 @@ impl Desktop {
                 log::info(&format!("saved an edit to {stem}"));
                 self.edit = None;
                 self.modal = false;
+                if self.popup_open {
+                    self.popup_search_focus_pending = true;
+                }
                 ui.close_window();
 
                 let caret = self.caret;

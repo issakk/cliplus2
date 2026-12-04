@@ -1,6 +1,6 @@
 //! The settings window: the same fields as the Win32 dialog, in a CPUI form.
 
-use cpui::{Key, Ui};
+use cpui::{Key, Rect, Ui};
 
 use super::{base_options, cleanup_window, Desktop};
 use crate::log;
@@ -8,11 +8,30 @@ use crate::settings::{self, Hotkey};
 
 impl Desktop {
     pub(super) fn settings_ui(&mut self, ui: &mut Ui<'_>) {
+        if std::mem::take(&mut self.settings_focus_pending) {
+            ui.focus_window();
+            super::take_foreground("ClipPlus 设置");
+        }
+
+        // `response.focused()` is per window: it stays true while the window
+        // sits in the background. The global hotkey must not stay suspended
+        // there, so check who owns the foreground window too.
+        let foreground = crate::win::foreground_window();
+        let active = crate::win::window_process_id(foreground) == std::process::id()
+            && crate::win::window_text(foreground) == "ClipPlus 设置";
+        if !active && (self.recording || self.settings_focus) {
+            self.recording = false;
+            self.settings_focus = false;
+            crate::apply_hotkey();
+        }
+
+        let mut escape_handled = false;
         if self.recording {
             if ui.input().keys.contains(&Key::Escape) {
                 self.recording = false;
                 crate::apply_hotkey();
                 self.settings_focus = false;
+                escape_handled = true;
             } else if let Some(shortcut) = ui.input().shortcuts.last().copied() {
                 match super::hotkey_text(shortcut) {
                     Some(text) => {
@@ -32,7 +51,7 @@ impl Desktop {
             }
         }
 
-        if !self.recording && ui.key_pressed(Key::Escape) {
+        if !self.recording && !escape_handled && ui.key_pressed(Key::Escape) {
             self.settings_focus = false;
             crate::apply_hotkey();
             ui.close_window();
@@ -40,6 +59,10 @@ impl Desktop {
         }
 
         let theme = ui.theme();
+        // Only a recorder that was already running can be left by a click:
+        // the click that starts it lands outside the row it is about to draw.
+        let was_recording = self.recording;
+        let mut record_rect: Option<Rect> = None;
         ui.column().fill().p(16).gap(12).children(|ui| {
             ui.heading("ClipPlus 设置");
 
@@ -47,25 +70,30 @@ impl Desktop {
                 ui.form().children(|ui| {
                     ui.field("热键（点录制或直接输入）").children(|ui| {
                         if self.recording {
-                            ui.row().gap(8).items_center().children(|ui| {
-                                ui.text("按下组合键…（Esc 取消）").muted();
-                                if ui.button("取消").small().clicked() {
-                                    self.recording = false;
-                                    self.settings_focus = false;
-                                    crate::apply_hotkey();
-                                }
-                            });
+                            let (_, row) = ui
+                                .row()
+                                .gap(8)
+                                .items_center()
+                                .children_with_response(|ui| {
+                                    ui.text("按下组合键…（Esc 取消）").muted();
+                                    if ui.button("取消").small().clicked() {
+                                        self.recording = false;
+                                        self.settings_focus = false;
+                                        crate::apply_hotkey();
+                                    }
+                                });
+                            record_rect = Some(row.rect());
                         } else {
                             let response = ui
                                 .text_input(&mut self.settings.hotkey)
                                 .w(260)
                                 .response();
 
-                            if response.focused() && !self.settings_focus {
+                            if active && response.focused() && !self.settings_focus {
                                 crate::suspend_hotkey();
                                 self.settings_focus = true;
                             }
-                            if !response.focused() && self.settings_focus {
+                            if (!active || !response.focused()) && self.settings_focus {
                                 crate::apply_hotkey();
                                 self.settings_focus = false;
                             }
@@ -104,7 +132,7 @@ impl Desktop {
                     });
 
                     ui.field("记录").children(|ui| {
-                        ui.row().gap(16).children(|ui| {
+                        ui.row().gap(16).flex_wrap().children(|ui| {
                             ui.checkbox(&mut self.settings.capture_text, "记录文本");
                             ui.checkbox(&mut self.settings.capture_images, "记录图片");
                             ui.checkbox(&mut self.settings.capture_files, "记录文件");
@@ -114,7 +142,7 @@ impl Desktop {
                 });
 
                 ui.text(
-                    "热键、记录开关和字号立即生效；勾掉「超限写 .bin」= 超长文本和图片直接丢弃。其余项需重启。",
+                    "热键和记录开关立即生效；勾掉「超限写 .bin」= 超长文本和图片直接丢弃。其余项需重启。",
                 )
                 .text_sm()
                 .muted();
@@ -127,15 +155,23 @@ impl Desktop {
             ui.row().w_fill().gap(8).children(|ui| {
                 if ui.button("清理…").clicked() {
                     self.cleanup_seen = true;
-                    if !ui.is_window_open(cleanup_window()) {
-                        let options = base_options("ClipPlus 清理")
-                            .size(680, 720)
-                            .min_size(520, 640)
-                            .resizable(true);
-                        ui.open_window(cleanup_window(), options);
-                        self.opened_this_update = true;
+                    let (x, y) = super::centered_on_cursor(680.0, 660.0);
+                    let options = base_options("ClipPlus 清理")
+                        .size(680, 660)
+                        .position(x, y)
+                        .resizable(false);
+                    // Also raises it when it is already open behind this window.
+                    log::info("cleanup window opening");
+                    ui.open_window(cleanup_window(), options);
+                    self.cleanup_focus_pending = true;
+                    self.opened_this_update = true;
+                    if !self.cleanup.in_flight {
+                        self.cleanup.status.clear();
                     }
-                    if self.cleanup.usage.is_empty() && !self.cleanup.usage_running {
+                    // Every open re-reads the folder: this panel is what tells
+                    // a quiet sync failure from a quiet week, so it must not keep
+                    // last week's answer.
+                    if !self.cleanup.usage_running {
                         self.start_usage();
                     }
                 }
@@ -153,6 +189,18 @@ impl Desktop {
                 }
             });
         });
+
+        // A click anywhere but the recording row leaves the recorder, the way
+        // an EN_KILLFOCUS on the old field did.
+        if was_recording && self.recording && ui.input().pressed {
+            let inside = record_rect
+                .is_some_and(|rect| ui.input().pointer.is_some_and(|(x, y)| rect.contains(x, y)));
+            if !inside {
+                self.recording = false;
+                self.settings_focus = false;
+                crate::apply_hotkey();
+            }
+        }
     }
 
     fn save_settings(&mut self, ui: &mut Ui<'_>) {
@@ -165,7 +213,7 @@ impl Desktop {
         let typed = self.settings.hotkey.trim().to_string();
         let Some(hotkey) = settings::parse_hotkey(&typed) else {
             self.settings.error = Some(format!(
-                "热键 “{typed}” 不能用。点进热键框直接按下组合键即可；需要至少一个修饰键（Ctrl/Alt/Shift/Win），只有 F1-F24 能单独使用。"
+                "热键 “{typed}” 不能用。点「录制」再按组合键，或直接在框里输入；需要至少一个修饰键（Ctrl/Alt/Shift/Win），只有 F1-F24 能单独使用。"
             ));
             return;
         };

@@ -155,6 +155,9 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
+pub const WM_SETICON: u32 = 0x0080;
+pub const ICON_SMALL: usize = 0;
+pub const ICON_BIG: usize = 1;
 
 pub const MF_STRING: u32 = 0x0000;
 pub const MF_SEPARATOR: u32 = 0x0800;
@@ -680,6 +683,7 @@ extern "system" {
     pub fn GetDlgItem(hDlg: HWND, nIDDlgItem: i32) -> HWND;
     pub fn GetDlgCtrlID(hWnd: HWND) -> i32;
     pub fn EnumChildWindows(hWndParent: HWND, lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> i32;
+    pub fn EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> i32;
 }
 
 // ------------------------------------------------------------------ dwmapi.dll
@@ -1146,6 +1150,11 @@ pub fn enable_window(hwnd: HWND, enabled: bool) {
 /// shortcuts display; this is what the running process displays).
 const APP_ICON: &[u8] = include_bytes!("../../assets/clipplus.ico");
 
+/// The icon handles shared by every window. Sending them again is cheap and
+/// does not allocate; destroying them would leave the windows pointing at a
+/// dead handle.
+static WINDOW_ICONS: OnceLock<(HICON, HICON)> = OnceLock::new();
+
 /// An HICON at `size` device pixels out of the embedded .ico.
 ///
 /// The directory is scanned for the entry closest to the request and Windows
@@ -1232,6 +1241,22 @@ pub fn app_icon(size: u32) -> HICON {
 
 /// The size the shell draws small icons at, in device pixels — the tray slot
 /// and the title bar both use it, and it already carries the monitor's DPI.
+/// Gives a CPUI window the same icon the Win32 window classes used to have.
+///
+/// CPUI has no icon option in use here, and winit's default is not the app's
+/// embedded icon; the title bar, taskbar and Alt-Tab read `WM_SETICON`.
+pub fn set_window_icons(hwnd: HWND) {
+    if hwnd == 0 {
+        return;
+    }
+    let (small, big) =
+        *WINDOW_ICONS.get_or_init(|| (app_icon(small_icon_size()), app_icon(large_icon_size())));
+    unsafe {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+    }
+}
+
 pub fn small_icon_size() -> u32 {
     unsafe { GetSystemMetrics(SM_CXSMICON) as u32 }
 }
@@ -1761,6 +1786,41 @@ pub fn force_foreground(hwnd: HWND) -> bool {
 
         ok
     }
+}
+
+/// State for `find_own_visible_window`'s enumeration.
+struct WindowSearch {
+    title: String,
+    pid: u32,
+    found: HWND,
+}
+
+unsafe extern "system" fn visit_own_window(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let search = unsafe { &mut *(lparam as *mut WindowSearch) };
+    let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+    if !visible || process_id_of(hwnd) != search.pid || window_text(hwnd) != search.title {
+        return 1;
+    }
+    search.found = hwnd;
+    0
+}
+
+/// The visible top-level window of this process with exactly `title`.
+///
+/// CPUI's `focus_window` is a plain `SetForegroundWindow`, which Windows can
+/// refuse when the request comes from a global hotkey. The old popup worked
+/// around that by attaching to the foreground thread; this finds the HWND to
+/// do the same with, without CPUI having to expose raw handles.
+pub fn find_own_visible_window(title: &str) -> HWND {
+    let mut search = WindowSearch {
+        title: title.to_string(),
+        pid: std::process::id(),
+        found: 0,
+    };
+    unsafe {
+        EnumWindows(visit_own_window, &mut search as *mut _ as LPARAM);
+    }
+    search.found
 }
 
 pub fn set_foreground(hwnd: HWND) -> bool {

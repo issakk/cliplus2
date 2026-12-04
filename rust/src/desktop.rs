@@ -25,6 +25,9 @@ use crate::settings;
 use crate::store::{BinPreview, DupeScan, MachineTab, Store, UsageScan};
 use crate::win;
 
+/// The UI font size the layouts are written for, in logical pixels.
+const UI_FONT_SIZE: f32 = 15.0;
+
 /// The popup's size and minimum, both in logical pixels at 96 DPI.
 const POPUP_WIDTH: f32 = 620.0;
 const POPUP_HEIGHT: f32 = 480.0;
@@ -96,7 +99,7 @@ pub(super) fn edit_window() -> Window {
 /// the system text size. Window-specific size and frame settings are added by
 /// each opener.
 fn base_options(title: impl Into<String>) -> Options {
-    let theme = Theme::dark().with_font_size(15);
+    let theme = Theme::dark().with_font_size(UI_FONT_SIZE);
     Options::new(title)
         .theme(theme)
         .appearance(Appearance::Dark)
@@ -306,6 +309,16 @@ pub struct Desktop {
 
     platform_started: bool,
     popup_open: bool,
+    /// The popup was just summoned and has not asked the system for the
+    /// foreground yet; the first frame does it explicitly, as the Win32
+    /// popup had to.
+    popup_focus_pending: bool,
+    /// The editor closed over an open popup: put the keyboard back in the
+    /// search box, as the Win32 editor did.
+    popup_search_focus_pending: bool,
+    settings_focus_pending: bool,
+    cleanup_focus_pending: bool,
+    edit_focus_pending: bool,
     /// An open request was queued during this update, so the window list still
     /// predates it. Reconciliation waits for the next update.
     opened_this_update: bool,
@@ -333,6 +346,9 @@ pub struct Desktop {
     delete_stems: Vec<String>,
     target: isize,
     shown_at: i64,
+    /// When a click on another app closed the popup. The same tray click can
+    /// arrive just after that foreground change; it must not reopen it.
+    last_foreground_close: i64,
     /// Changes whenever the popup is summoned or dismissed; a hotkey-release
     /// wait from an older summon must not close a newer one.
     popup_epoch: usize,
@@ -342,8 +358,12 @@ pub struct Desktop {
 
     popup_position: Option<(i32, i32)>,
     popup_size: Option<(i32, i32)>,
-    /// A payload that lives in a `.bin` is being read off the UI thread.
-    loading: bool,
+    /// Layout at the primary press, to tell a drag or stretch (which is worth
+    /// persisting on release) from a click on a row (which is not).
+    popup_press_layout: Option<((i32, i32), (i32, i32))>,
+    /// Stems whose payload lives in a `.bin` and is being read off the UI
+    /// thread; their rows show the loading hint.
+    loading_stems: HashSet<String>,
     /// A paste action that must run only once the popup has actually left the
     /// screen, so the injected keys land in the target, not in a topmost window.
     pending_paste: Option<ClipPayload>,
@@ -363,6 +383,11 @@ pub struct Desktop {
     /// The help dialog was open last frame, so its close can return the focus
     /// to the search box the way the Win32 popup's always-focused edit did.
     help_was_open: bool,
+    delete_was_open: bool,
+    /// A CPUI dialog (help or delete) is up inside the popup. A click on
+    /// another app must not take the question down with the popup, the way
+    /// the Win32 message boxes held it.
+    popup_dialog_open: bool,
 
     cleanup: CleanupState,
     cleanup_seen: bool,
@@ -415,6 +440,11 @@ impl Desktop {
             waker,
             platform_started: false,
             popup_open: false,
+            popup_focus_pending: false,
+            popup_search_focus_pending: false,
+            settings_focus_pending: false,
+            cleanup_focus_pending: false,
+            edit_focus_pending: false,
             opened_this_update: false,
             query: String::new(),
             seen_query: String::new(),
@@ -436,11 +466,13 @@ impl Desktop {
             delete_stems: Vec::new(),
             target: 0,
             shown_at: 0,
+            last_foreground_close: 0,
             popup_epoch: 0,
             generation: 0,
             popup_position: None,
             popup_size: None,
-            loading: false,
+            popup_press_layout: None,
+            loading_stems: HashSet::new(),
             pending_paste: None,
             thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
@@ -453,6 +485,8 @@ impl Desktop {
             settings_seen: false,
             recording: false,
             help_was_open: false,
+            delete_was_open: false,
+            popup_dialog_open: false,
             cleanup: CleanupState::defaults(),
             cleanup_seen: false,
         }
@@ -539,11 +573,15 @@ impl Desktop {
         self.drag = None;
         self.drag_row = None;
         self.delete_stems.clear();
-        self.loading = false;
+        self.loading_stems.clear();
+        self.popup_search_focus_pending = false;
+        self.popup_press_layout = None;
         self.pending_paste = None;
         self.list_focused = false;
         self.search_focused = true;
         self.help_was_open = false;
+        self.delete_was_open = false;
+        self.popup_dialog_open = false;
         self.refresh(true);
 
         let current = crate::current_settings();
@@ -559,12 +597,20 @@ impl Desktop {
         // late. The launcher-palette rule lives in `paste.rs`.
         self.target = crate::paste::capture_paste_target();
         self.shown_at = settings::now_ms();
+        self.last_foreground_close = 0;
         self.popup_epoch = self.popup_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
         self.popup_open = true;
+        self.popup_focus_pending = true;
         self.opened_this_update = true;
         self.modal = self.edit.is_some();
 
+        log::info(&format!(
+            "popup opening: {} row(s), size {:?}, position {:?}",
+            self.items.len(),
+            self.popup_size,
+            self.popup_position
+        ));
         let options = self.popup_options();
         app.open_window(popup_window(), options);
     }
@@ -574,7 +620,10 @@ impl Desktop {
     fn begin_close_popup(&mut self) {
         self.save_layout();
         self.popup_open = false;
-        self.loading = false;
+        self.popup_focus_pending = false;
+        self.popup_search_focus_pending = false;
+        self.popup_press_layout = None;
+        self.loading_stems.clear();
         self.popup_epoch = self.popup_epoch.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);
         self.drag = None;
@@ -582,6 +631,10 @@ impl Desktop {
         self.menu_row = None;
         self.list_focused = false;
         self.search_focused = false;
+        self.help_was_open = false;
+        self.delete_was_open = false;
+        self.popup_dialog_open = false;
+        self.delete_stems.clear();
         self.modal = self.edit.is_some();
     }
 
@@ -602,9 +655,13 @@ impl Desktop {
             self.fill_settings();
         }
         self.settings_seen = true;
+        self.settings_focus_pending = true;
         self.opened_this_update = true;
+        log::info("settings window opening");
+        let (x, y) = centered_on_cursor(640.0, 560.0);
         let options = base_options("ClipPlus 设置")
             .size(640, 560)
+            .position(x, y)
             .resizable(false);
         app.open_window(settings_window(), options);
     }
@@ -634,6 +691,7 @@ impl Desktop {
     /// The settings window is gone, however it went: put the global hotkey back.
     fn settings_closed(&mut self) {
         self.recording = false;
+        self.settings_focus_pending = false;
         if self.settings_focus {
             self.settings_focus = false;
         }
@@ -641,6 +699,12 @@ impl Desktop {
     }
 
     fn cleanup_closed(&mut self) {
+        self.cleanup_focus_pending = false;
+        if self.settings_seen && self.edit.is_none() && !self.popup_open {
+            // The cleanup window was opened from settings; closing it hands
+            // the foreground back there, as the Win32 pair did.
+            self.settings_focus_pending = true;
+        }
         self.cleanup.open_bins = false;
         self.cleanup.open_dupes = false;
 
@@ -655,9 +719,11 @@ impl Desktop {
     }
 
     fn edit_options() -> Options {
+        let (x, y) = centered_on_cursor(560.0, 400.0);
         base_options("ClipPlus 编辑")
             .size(560, 400)
-            .min_size(380, 300)
+            .min_size(380, 340)
+            .position(x, y)
             .resizable(true)
             .always_on_top(true)
     }
@@ -668,14 +734,20 @@ impl Desktop {
             text,
             error: None,
         });
+        self.edit_focus_pending = true;
         self.opened_this_update = true;
         self.modal = true;
+        log::info(&format!("editor opening for {stem}"));
         app.open_window(edit_window(), Self::edit_options());
     }
 
     fn edit_closed(&mut self) {
+        self.edit_focus_pending = false;
         self.edit = None;
         self.modal = false;
+        if self.popup_open {
+            self.popup_search_focus_pending = true;
+        }
     }
 
     // --------------------------------------------------------------- data load
@@ -736,7 +808,7 @@ impl Desktop {
 
         let id = self.generation.wrapping_add(1);
         self.generation = id;
-        self.loading = true;
+        self.loading_stems = stems.iter().cloned().collect();
 
         let store = Arc::clone(&self.store);
         let tx = self.tx.clone();
@@ -784,7 +856,7 @@ impl Desktop {
                 }
                 if self.popup_open {
                     self.close_popup(app);
-                } else {
+                } else if settings::now_ms() - self.last_foreground_close >= SHOW_GRACE_MS {
                     self.open_popup(app);
                 }
             }
@@ -807,12 +879,44 @@ impl Desktop {
                 crate::platform::request_quit();
                 app.quit();
             }
-            Event::Platform(crate::platform::PlatformEvent::Foreground(pid)) => {
+            Event::Platform(crate::platform::PlatformEvent::Foreground { pid, window }) => {
+                // The Win32 settings window re-registered the hotkey on the
+                // field's EN_KILLFOCUS, including when the whole window lost the
+                // foreground. CPUI only reports widget focus on a frame, so the
+                // foreground hook is what sees this case while the window sits
+                // in the background.
+                let own = pid == std::process::id();
+                // Only our own windows need the title; reading another app's
+                // caption is neither needed nor worth the round trip.
+                let title = if own {
+                    win::window_text(window)
+                } else {
+                    String::new()
+                };
+                let settings_foreground = own && title == "ClipPlus 设置";
+                if self.settings_seen
+                    && (self.settings_focus || self.recording)
+                    && !settings_foreground
+                {
+                    self.settings_focus = false;
+                    self.recording = false;
+                    crate::apply_hotkey();
+                }
+
+                // Another app, or another ClipPlus window that is not the
+                // editor's modal hold, takes the popup down. The title is what
+                // lets one process tell its own windows apart; the popup and
+                // the editor are the two that keep it up.
+                let popup_foreground = own && title == "ClipPlus";
+                let editor_foreground = own && title == "ClipPlus 编辑";
                 if self.popup_open
-                    && pid != std::process::id()
                     && !self.modal
+                    && !self.popup_dialog_open
+                    && !popup_foreground
+                    && !editor_foreground
                     && settings::now_ms() - self.shown_at >= SHOW_GRACE_MS
                 {
+                    self.last_foreground_close = settings::now_ms();
                     self.close_popup(app);
                 }
             }
@@ -928,7 +1032,7 @@ impl Desktop {
             log::info("a superseded hydration finished; dropped");
             return;
         }
-        self.loading = false;
+        self.loading_stems.clear();
 
         match done.action {
             HydrateAction::Paste => match done.payload {
@@ -1030,6 +1134,8 @@ impl Desktop {
     }
 
     fn selected_stems(&self) -> Vec<String> {
+        // `selected` is a `BTreeSet`, so this is list order; a multi-copy joins
+        // the clips oldest to newest, as the Win32 list did.
         self.selected
             .iter()
             .filter_map(|index| self.items.get(*index))
@@ -1147,8 +1253,10 @@ impl Desktop {
             text,
             error: None,
         });
+        self.edit_focus_pending = true;
         self.opened_this_update = true;
         self.modal = true;
+        log::info(&format!("editor opening for {stem}"));
         ui.open_window(edit_window(), Self::edit_options());
     }
 }
@@ -1281,6 +1389,25 @@ fn joined_payload(store: &Store, stems: &[String]) -> Option<ClipPayload> {
     joined
 }
 
+/// CPUI's `focus_window` is a plain `SetForegroundWindow`; Windows can refuse
+/// that for a window summoned by a global hotkey. Back it with the same
+/// attach-to-the-foreground-thread fallback the Win32 popup used.
+pub(super) fn take_foreground(title: &str) {
+    let hwnd = win::find_own_visible_window(title);
+    if hwnd == 0 {
+        log::warn(&format!(
+            "no visible {title} window to bring to the foreground"
+        ));
+    } else {
+        // CPUI leaves the window icon to the platform; the Win32 windows had
+        // the app's icon on the title bar and taskbar.
+        win::set_window_icons(hwnd);
+        if !win::force_foreground(hwnd) {
+            log::warn(&format!("could not bring {title} to the foreground"));
+        }
+    }
+}
+
 /// Pixels per logical pixel at `point`, with the old build's sanity floor.
 fn monitor_scale(x: i32, y: i32) -> f64 {
     let scale = win::dpi_at(win::POINT { x, y }) as f64 / 96.0;
@@ -1313,8 +1440,8 @@ fn clamp_position(position: (i32, i32), size: (i32, i32)) -> (i32, i32) {
     )
 }
 
-/// Where the popup opens the first time: centred on the monitor the cursor is
-/// on, the way the Win32 popup did.
+/// Where a window opens: centred on the monitor the cursor is on, the way the
+/// Win32 popup and its dialogs did.
 fn centered_on_cursor(width: f32, height: f32) -> (i32, i32) {
     let cursor = win::cursor_position();
     let area = win::work_area_at(cursor);

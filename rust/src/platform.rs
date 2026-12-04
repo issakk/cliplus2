@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::clip::{ClipContext, ClipPayload};
 use crate::clipboard::{self, Capture};
@@ -39,9 +40,10 @@ pub enum PlatformEvent {
     TraySettings,
     /// 托盘菜单的退出项:各 UI 收尾自己的部分,再回到这里结束进程。
     Quit,
-    /// 前台窗口换了,给新的进程 id。弹窗靠它实现「点别处就收起」——
-    /// CPUI 把 `WindowEvent::Focused` 内部消化了,没有失去焦点的回调。
-    Foreground(u32),
+    /// 前台窗口换了:新的进程 id 和窗口句柄。弹窗靠它实现「点别处就收起」,
+    /// 设置窗口靠它判断自己是否还在前台——CPUI 把 `WindowEvent::Focused`
+    /// 内部消化了,没有失去焦点的回调。
+    Foreground { pid: u32, window: win::HWND },
 }
 
 /// 事件的去处。
@@ -82,6 +84,19 @@ pub fn start(sink: Sink) {
 pub fn shutdown() {
     let handle = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(handle) = handle {
+        // The CPUI loop can end without the tray having asked (a failed event
+        // loop, or the last window closing on some path). Post the quit before
+        // joining, or this would wait on a message loop nobody stopped.
+        let mut hwnd = PLATFORM_WINDOW.load(Ordering::SeqCst);
+        // The thread may still be creating its message window.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hwnd == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            hwnd = PLATFORM_WINDOW.load(Ordering::SeqCst);
+        }
+        if hwnd != 0 {
+            win::post_message(hwnd, WM_APP_QUIT, 0, 0);
+        }
         let _ = handle.join();
     }
 }
@@ -210,7 +225,7 @@ unsafe extern "system" fn foreground_changed(
 
     let pid = win::window_process_id(window);
     if pid != 0 {
-        emit(PlatformEvent::Foreground(pid));
+        emit(PlatformEvent::Foreground { pid, window });
     }
 }
 
@@ -406,7 +421,7 @@ fn register_hotkey_from_settings() {
             win::last_error()
         );
         log::error(&detail);
-        win::message_box("ClipPlus", &detail, win::MB_OK | win::MB_ICONERROR);
+        win::message_box("ClipPlus 热键", &detail, win::MB_OK | win::MB_ICONERROR);
     }
 }
 
