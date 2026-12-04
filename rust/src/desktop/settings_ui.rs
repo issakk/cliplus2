@@ -1,6 +1,6 @@
 //! The settings window: the same fields as the Win32 dialog, in a CPUI form.
 
-use cpui::{Key, Rect, Ui};
+use cpui::{IconName, Key, Rect, Ui};
 
 use super::{base_options, cleanup_window, Desktop};
 use crate::log;
@@ -64,132 +64,166 @@ impl Desktop {
         // the click that starts it lands outside the row it is about to draw.
         let was_recording = self.recording;
         let mut record_rect: Option<Rect> = None;
-        ui.column().fill().p(16).gap(12).children(|ui| {
-            ui.heading("ClipPlus 设置");
+        let gap = theme.spacing * 1.5;
+        ui.column()
+            .fill()
+            .p(theme.spacing * 2.0)
+            .gap(gap)
+            .children(|ui| {
+                ui.row().gap(theme.spacing).children(|ui| {
+                    ui.icon(IconName::Settings).size(theme.font_size_title);
+                    ui.title("ClipPlus 设置");
+                });
 
-            ui.scroll().fill().children(|ui| {
-                ui.form().children(|ui| {
-                    ui.field("热键（点录制或直接输入）").children(|ui| {
-                        if self.recording {
-                            let (_, row) = ui
-                                .row()
-                                .gap(8)
-                                .items_center()
-                                .children_with_response(|ui| {
-                                    ui.text("按下组合键…（Esc 取消）").muted();
-                                    if ui.button("取消").small().clicked() {
-                                        self.recording = false;
-                                        self.settings_focus = false;
-                                        crate::apply_hotkey();
+                ui.scroll().fill().gap(gap).children(|ui| {
+                    ui.card().p(gap).children(|ui| {
+                        ui.heading("快捷键与同步");
+                        ui.form().children(|ui| {
+                            ui.field("热键")
+                                .description("点录制按下组合键，或直接输入；保存后立即生效")
+                                .children(|ui| {
+                                    if self.recording {
+                                        let (_, row) = ui
+                                            .row()
+                                            .w_fill()
+                                            .gap(theme.spacing)
+                                            .children_with_response(|ui| {
+                                                ui.text("按下组合键…（Esc 取消）")
+                                                    .muted()
+                                                    .truncate();
+                                                if ui.button("取消").small().clicked() {
+                                                    self.recording = false;
+                                                    self.settings_focus = false;
+                                                    crate::apply_hotkey();
+                                                }
+                                            });
+                                        record_rect = Some(row.rect());
+                                    } else {
+                                        ui.row().w_fill().gap(theme.spacing).children(|ui| {
+                                            let response = ui
+                                                .text_input(&mut self.settings.hotkey)
+                                                .icon(IconName::Keyboard)
+                                                .response();
+
+                                            if active && response.focused() && !self.settings_focus
+                                            {
+                                                crate::suspend_hotkey();
+                                                self.settings_focus = true;
+                                            }
+                                            if (!active || !response.focused())
+                                                && self.settings_focus
+                                            {
+                                                crate::apply_hotkey();
+                                                self.settings_focus = false;
+                                            }
+
+                                            if ui.button("录制").outline().clicked() {
+                                                self.recording = true;
+                                                if !self.settings_focus {
+                                                    crate::suspend_hotkey();
+                                                    self.settings_focus = true;
+                                                }
+                                                self.settings.error = None;
+                                            }
+                                        });
                                     }
                                 });
-                            record_rect = Some(row.rect());
-                        } else {
-                            let response = ui
-                                .text_input(&mut self.settings.hotkey)
-                                .w(260)
-                                .response();
 
-                            if active && response.focused() && !self.settings_focus {
-                                crate::suspend_hotkey();
-                                self.settings_focus = true;
-                            }
-                            if (!active || !response.focused()) && self.settings_focus {
-                                crate::apply_hotkey();
-                                self.settings_focus = false;
-                            }
-
-                            if ui.button("录制").small().clicked() {
-                                self.recording = true;
-                                if !self.settings_focus {
-                                    crate::suspend_hotkey();
-                                    self.settings_focus = true;
-                                }
-                                self.settings.error = None;
-                            }
-                        }
-                    });
-
-                    ui.field("同步目录（留空 = 自动）").children(|ui| {
-                        ui.text_input(&mut self.settings.sync_root).w_fill();
-                    });
-
-                    ui.field("保留天数（0 = 不清理）").children(|ui| {
-                        ui.number_input(&mut self.settings.retention_days, 0..=36500)
-                            .w(160);
-                    });
-
-                    ui.field("单条上限（MB）").children(|ui| {
-                        ui.number_input(&mut self.settings.max_blob_mb, 1..=10240).w(160);
-                    });
-
-                    ui.field("内联文本上限（字符）").children(|ui| {
-                        ui.number_input(&mut self.settings.inline_limit, 0..=1_000_000)
-                            .w(180);
-                    });
-
-                    ui.field("重扫间隔（秒）").children(|ui| {
-                        ui.number_input(&mut self.settings.rescan, 10..=86_400).w(160);
-                    });
-
-                    ui.field("记录").children(|ui| {
-                        ui.row().gap(16).flex_wrap().children(|ui| {
-                            ui.checkbox(&mut self.settings.capture_text, "记录文本");
-                            ui.checkbox(&mut self.settings.capture_images, "记录图片");
-                            ui.checkbox(&mut self.settings.capture_files, "记录文件");
-                            ui.checkbox(&mut self.settings.write_blobs, "超限写 .bin");
+                            ui.field("同步目录")
+                                .description("留空 = 自动查找；更改后需重启")
+                                .children(|ui| {
+                                    ui.text_input(&mut self.settings.sync_root)
+                                        .icon(IconName::Folder)
+                                        .placeholder("自动查找同步目录");
+                                });
                         });
+                    });
+
+                    ui.card().p(gap).children(|ui| {
+                        ui.heading("存储策略");
+                        ui.grid(theme.font_size * 14.0).gap(gap).children(|ui| {
+                            ui.field("保留天数")
+                                .description("天；0 = 不清理")
+                                .children(|ui| {
+                                    ui.number_input(&mut self.settings.retention_days, 0..=36500);
+                                });
+                            ui.field("单条上限").description("MB").children(|ui| {
+                                ui.number_input(&mut self.settings.max_blob_mb, 1..=10240);
+                            });
+                            ui.field("内联文本上限").description("字符").children(|ui| {
+                                ui.number_input(&mut self.settings.inline_limit, 0..=1_000_000);
+                            });
+                            ui.field("重扫间隔").description("秒").children(|ui| {
+                                ui.number_input(&mut self.settings.rescan, 10..=86_400);
+                            });
+                        });
+                        ui.text("以上存储设置在重启后生效").text_sm().muted();
+                    });
+
+                    ui.card().p(gap).children(|ui| {
+                        ui.heading("记录内容");
+                        ui.grid(theme.font_size * 14.0)
+                            .gap(theme.spacing)
+                            .children(|ui| {
+                                ui.switch(&mut self.settings.capture_text, "记录文本");
+                                ui.switch(&mut self.settings.capture_images, "记录图片");
+                                ui.switch(&mut self.settings.capture_files, "记录文件");
+                                ui.switch(&mut self.settings.write_blobs, "超限写 .bin");
+                            });
+                        ui.text(
+                            "记录开关保存后立即生效；关闭「超限写 .bin」会直接丢弃超长文本和图片。",
+                        )
+                        .text_sm()
+                        .muted();
                     });
                 });
 
-                ui.text(
-                    "热键和记录开关立即生效；勾掉「超限写 .bin」= 超长文本和图片直接丢弃。其余项需重启。",
-                )
-                .text_sm()
-                .muted();
-            });
+                if let Some(error) = self.settings.error.as_deref() {
+                    ui.scroll()
+                        .w_fill()
+                        .max_h(theme.control_height * 3.0)
+                        .children(|ui| {
+                            ui.alert(error).danger();
+                        });
+                }
 
-            if let Some(error) = self.settings.error.as_deref() {
-                ui.text(error).text_color(theme.danger);
-            }
-
-            ui.row().w_fill().gap(8).children(|ui| {
-                if ui.button("清理…").clicked() {
-                    self.cleanup_seen = true;
-                    let (x, y) = super::centered_on_cursor(680.0, 660.0);
-                    let options = base_options("ClipPlus 清理")
-                        .size(680, 660)
-                        .position(x, y)
-                        .resizable(false);
-                    // Also raises it when it is already open behind this window.
-                    log::info("cleanup window opening");
-                    ui.open_window(cleanup_window(), options);
-                    self.cleanup_focus_pending = true;
-                    self.opened_this_update = true;
-                    if !self.cleanup.in_flight {
-                        self.cleanup.status.clear();
+                ui.row().w_fill().gap(theme.spacing).children(|ui| {
+                    if ui.button("清理…").ghost().icon(IconName::Trash).clicked() {
+                        self.cleanup_seen = true;
+                        let (x, y) = super::centered_on_cursor(680.0, 660.0);
+                        let options = base_options("ClipPlus 清理")
+                            .size(680, 660)
+                            .position(x, y)
+                            .resizable(false);
+                        // Also raises it when it is already open behind this window.
+                        log::info("cleanup window opening");
+                        ui.open_window(cleanup_window(), options);
+                        self.cleanup_focus_pending = true;
+                        self.opened_this_update = true;
+                        if !self.cleanup.in_flight {
+                            self.cleanup.status.clear();
+                        }
+                        // Every open re-reads the folder: this panel is what tells
+                        // a quiet sync failure from a quiet week, so it must not keep
+                        // last week's answer.
+                        if !self.cleanup.usage_running {
+                            self.start_usage();
+                        }
                     }
-                    // Every open re-reads the folder: this panel is what tells
-                    // a quiet sync failure from a quiet week, so it must not keep
-                    // last week's answer.
-                    if !self.cleanup.usage_running {
-                        self.start_usage();
+
+                    ui.spacer();
+
+                    if ui.button("取消").outline().clicked() {
+                        self.settings_focus = false;
+                        crate::apply_hotkey();
+                        ui.close_window();
                     }
-                }
-
-                ui.spacer();
-
-                if ui.button("取消").clicked() {
-                    self.settings_focus = false;
-                    crate::apply_hotkey();
-                    ui.close_window();
-                }
-                if ui.button("保存").primary().clicked() {
-                    self.save_settings(ui);
-                    ui.request_repaint();
-                }
+                    if ui.button("保存").primary().icon(IconName::Save).clicked() {
+                        self.save_settings(ui);
+                        ui.request_repaint();
+                    }
+                });
             });
-        });
 
         // A click anywhere but the recording row leaves the recorder, the way
         // an EN_KILLFOCUS on the old field did.

@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use cpui::{Color, Key, Rect, Ui};
+use cpui::{Color, Font, IconName, Key, Rect, Shortcut, Theme, Ui};
 
 use super::{
     command_key, Action, Desktop, HELP_TEXT, HINT_WHEN_EMPTY, KIND_OPTIONS, LOADING_HINT,
-    ROW_HEIGHT, TIME_OPTIONS, UI_FONT_SIZE,
+    ROW_HEIGHT, TIME_OPTIONS,
 };
 use crate::clip::ClipKind;
 use crate::log;
@@ -138,41 +138,35 @@ impl Desktop {
         }
 
         let theme = ui.theme();
-        let pad = 10.0;
-        let gap = 6.0;
-        let band = theme.control_height;
-        // The row grows with the system text size, not just DPI: two lines at a
-        // larger font do not fit the 96-DPI 46 any more. `List` adds the same
-        // font growth again to the height it is given, so estimate the painted
-        // height for the list math and the thumbnail.
-        let row_extra = theme.font_size - UI_FONT_SIZE;
-        let row_height = (band * 1.45).max(ROW_HEIGHT);
-        let row_paint = row_height + row_extra;
-        // A little over the row, so a short list keeps its newest row on the
-        // bottom edge instead of clipping the oldest one.
-        let row_step = row_paint + 2.0;
-        let available = (height - pad * 2.0 - band * 2.0 - gap * 2.0).max(row_height);
+        let pad = theme.spacing * 1.5;
+        let gap = theme.spacing * 0.75;
+        let control_pad = theme.spacing;
+        let preview_font = ui.font_system().metrics(Font::ui(theme.font_size));
+        let meta_font = ui.font_system().metrics(Font::ui(theme.font_size_sm));
+        let content_height = (preview_font.ascent + preview_font.descent).ceil()
+            + (meta_font.ascent + meta_font.descent).ceil()
+            + gap * 1.25;
+        let (row_height, row_step) = popup_row_heights(&theme, content_height);
+        let chrome_height = popup_chrome_height(&theme);
+        let available = (height - chrome_height).max(0.0);
         let (list_height, visible_rows) = list_layout(self.items.len(), available, row_step);
         self.visible_rows = visible_rows;
-        let thumb = (row_paint * 0.74).min(64.0);
-        // The two dropdowns show the chosen value in their label; the widest
-        // (时间:近30天) has to fit at the system's text size too.
-        let kind_width = (theme.font_size * 7.2).max(112.0);
-        let time_width = (theme.font_size * 7.8).max(124.0);
+        let thumb = (row_step - gap * 2.0).min(52.0);
+        let kind_width = (theme.font_size_sm * 5.0 + theme.spacing * 4.0).max(104.0);
+        let time_width = kind_width;
 
-        // The bottom row has two checkboxes, two dropdowns and the `?` beside
-        // the search box. At a larger system text size they stop fitting the
-        // width the popup was remembered at; grow it (never past the work area)
-        // rather than clip a control. The estimate is only for the row, the
-        // search box takes what is left.
+        // Search has its own row. Only the filter controls set the minimum
+        // width; optional key caps must never force a wider popup.
         let wanted_width = (pad * 2.0
-            + 2.0 * (theme.font_size * 2.0 + 32.0)
+            + control_pad * 2.0
+            + 2.0
+            + 2.0 * (theme.font_size_sm * 2.0 + theme.spacing * 2.5 + 2.0)
             + kind_width
             + time_width
-            + band
-            + gap * 6.0
-            + 120.0)
+            + 2.0 * (theme.font_size_sm + 2.0 + gap * 0.5)
+            + gap * 4.0)
             .max(super::POPUP_MIN_WIDTH);
+        let wanted_height = (chrome_height + row_step * 2.0).max(super::POPUP_MIN_HEIGHT);
         if let Some((x, y)) = ui.window_position() {
             let scale = ui.scale_factor() as f64;
             let anchor = crate::win::POINT {
@@ -181,27 +175,24 @@ impl Desktop {
             };
             let area = crate::win::work_area_at(anchor);
             let max_width = (((area.right - area.left) as f64) / scale).floor() as f32;
-            // Whole logical pixels, with a little slack: the platform rounds
-            // the size in physical pixels, and a fraction would ask again every
-            // frame.
-            let target = wanted_width
-                .min(max_width)
-                .max(super::POPUP_MIN_WIDTH)
-                .ceil();
-            if width + 2.0 < target {
-                ui.set_window_size(target, height);
-                // Keep the grown window on the monitor it was left on.
+            let max_height = (((area.bottom - area.top) as f64) / scale).floor() as f32;
+            let target_width = width.max(wanted_width).min(max_width).ceil();
+            let target_height = height.max(wanted_height).min(max_height).ceil();
+            if (target_width - width).abs() > 2.0 || (target_height - height).abs() > 2.0 {
+                ui.set_window_size(target_width, target_height);
                 let left = (area.left as f64 / scale) as f32;
+                let top = (area.top as f64 / scale) as f32;
                 let right = (area.right as f64 / scale) as f32;
-                let nx = x.clamp(left, (right - target).max(left));
-                if (nx - x).abs() > 2.0 {
-                    ui.set_window_position(nx, y);
+                let bottom = (area.bottom as f64 / scale) as f32;
+                let nx = x.clamp(left, (right - target_width).max(left));
+                let ny = y.clamp(top, (bottom - target_height).max(top));
+                if (nx - x).abs() > 2.0 || (ny - y).abs() > 2.0 {
+                    ui.set_window_position(nx, ny);
                 }
             }
         }
 
-        let (background, accent, muted, warning) =
-            (theme.background, theme.accent, theme.muted, theme.warning);
+        let (accent, muted, warning) = (theme.accent, theme.muted, theme.warning);
 
         let tab_options: Vec<(Option<String>, String)> = self
             .tabs
@@ -215,8 +206,10 @@ impl Desktop {
         let mut tab_changed = false;
         let mut tab_clicked = false;
         let mut filter_changed = false;
+        let mut filter_control_changed = false;
         let mut list_response = None;
         let mut search_response = None;
+        let mut search_group_hovered = false;
         let mut other_focus = false;
         let mut menu_alive = false;
         let mut want_list_focus = false;
@@ -238,8 +231,18 @@ impl Desktop {
             .drag_window()
             .children(|ui| {
                 if items.is_empty() {
-                    ui.column().h(list_height).justify_center().children(|ui| {
-                        ui.text(HINT_WHEN_EMPTY).muted();
+                    ui.column().w_fill().h(list_height).children(|ui| {
+                        let empty = ui
+                            .empty(HINT_WHEN_EMPTY)
+                            .description("换个关键词，或复制一些内容");
+                        if list_height
+                            >= theme.spacing * 10.0
+                                + 40.0
+                                + theme.font_size_heading
+                                + theme.font_size_sm
+                        {
+                            drop(empty.icon(IconName::Search));
+                        }
                     });
                 } else {
                     let list = ui
@@ -251,40 +254,54 @@ impl Desktop {
                             let data = &items[row];
                             let is_selected = selected.contains(&row);
                             let row_background = if is_selected {
-                                background.mix(accent, 0.18)
+                                theme.surface.mix(accent, 0.18)
                             } else {
-                                background
+                                theme.surface
                             };
 
                             let (_, response) = ui
                                 .row()
                                 .fill()
-                                .px(8)
-                                .gap(8)
+                                .px(theme.spacing)
+                                .py(gap * 0.5)
+                                .gap(theme.spacing)
                                 .items_center()
                                 .bg(row_background)
+                                .rounded_md()
                                 .when(!is_selected, |row| row.hover(|style| style.bg(muted)))
                                 .children_with_response(|ui| {
-                                    if data.kind == ClipKind::Image {
-                                        if let Some(bitmap) = thumbs.get(&data.stem) {
-                                            ui.image(bitmap).size(thumb, thumb);
-                                        } else {
+                                    let bitmap = if data.kind == ClipKind::Image {
+                                        thumbs.get(&data.stem)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(bitmap) = bitmap {
+                                        ui.image(bitmap).size(thumb, thumb);
+                                    } else {
+                                        if data.kind == ClipKind::Image {
                                             thumb_requests.push(data.stem.clone());
-                                            ui.canvas(thumb, thumb).paint(|p| {
-                                                p.rounded(
-                                                    Rect::new(0.0, 0.0, thumb, thumb),
-                                                    4.0,
-                                                    muted,
-                                                );
-                                            });
                                         }
+                                        ui.row()
+                                            .size(thumb, thumb)
+                                            .bg_muted()
+                                            .rounded_md()
+                                            .center()
+                                            .children(|ui| {
+                                                let icon = match data.kind {
+                                                    ClipKind::Text => IconName::Text,
+                                                    ClipKind::Image => IconName::Image,
+                                                    ClipKind::Files => IconName::Files,
+                                                };
+                                                ui.icon(icon).text_color(theme.muted_foreground);
+                                            });
                                     }
 
-                                    ui.column().w_fill().gap(1.0).children(|ui| {
+                                    ui.column().w_fill().gap(gap * 0.25).children(|ui| {
                                         if loading_stems.contains(&data.stem) {
-                                            // The preview is what the Win32 row
-                                            // replaced; the source line stays.
-                                            ui.text(LOADING_HINT).muted().line_clamp(1);
+                                            ui.row().w_fill().gap(gap).children(|ui| {
+                                                ui.spinner();
+                                                ui.text(LOADING_HINT).muted().truncate();
+                                            });
                                         } else {
                                             text_runs(
                                                 ui,
@@ -293,7 +310,7 @@ impl Desktop {
                                                 false,
                                                 data.pinned,
                                                 warning,
-                                                background,
+                                                theme.warning_foreground,
                                                 accent,
                                             );
                                         }
@@ -304,7 +321,7 @@ impl Desktop {
                                             true,
                                             false,
                                             warning,
-                                            background,
+                                            theme.warning_foreground,
                                             accent,
                                         );
                                     });
@@ -327,14 +344,26 @@ impl Desktop {
                                 let opened = ui
                                     .context_menu(&response)
                                     .children(|ui| {
-                                        if ui.menu_item("粘贴  Enter").clicked() {
+                                        if ui
+                                            .menu_item("粘贴")
+                                            .icon(IconName::Clipboard)
+                                            .shortcut(Shortcut::new(Key::Enter))
+                                            .clicked()
+                                        {
                                             action = Some(Action::Paste);
                                         }
-                                        if ui.menu_item("复制  Ctrl+C").clicked() {
+                                        if ui
+                                            .menu_item("复制")
+                                            .icon(IconName::Copy)
+                                            .shortcut(Shortcut::command('c'))
+                                            .clicked()
+                                        {
                                             action = Some(Action::Copy);
                                         }
                                         if ui
-                                            .menu_item("编辑  Ctrl+E")
+                                            .menu_item("编辑")
+                                            .icon(IconName::Edit)
+                                            .shortcut(Shortcut::command('e'))
                                             .disabled(!editable)
                                             .clicked()
                                         {
@@ -342,20 +371,33 @@ impl Desktop {
                                         }
                                         if ui
                                             .menu_item(if pinned {
-                                                "取消固定  Ctrl+P"
+                                                "取消固定"
                                             } else {
-                                                "固定  Ctrl+P"
+                                                "固定"
                                             })
+                                            .icon(IconName::Pin)
+                                            .shortcut(Shortcut::command('p'))
                                             .clicked()
                                         {
                                             action = Some(Action::Pin);
                                         }
                                         ui.menu_separator();
-                                        if ui.menu_item("删除  Del").danger().clicked() {
+                                        if ui
+                                            .menu_item("删除")
+                                            .icon(IconName::Trash)
+                                            .shortcut(Shortcut::new(Key::Delete))
+                                            .danger()
+                                            .clicked()
+                                        {
                                             action = Some(Action::Delete);
                                         }
                                         ui.menu_separator();
-                                        if ui.menu_item("全选  Ctrl+A").clicked() {
+                                        if ui
+                                            .menu_item("全选")
+                                            .icon(IconName::List)
+                                            .shortcut(Shortcut::command('a'))
+                                            .clicked()
+                                        {
                                             action = Some(Action::SelectAll);
                                         }
                                     })
@@ -368,17 +410,16 @@ impl Desktop {
                     list_response = Some(list);
                 }
 
-                // The tab strip doubles as a drag handle where it is empty, the
-                // way the GDI strip did.
+                ui.separator();
+                // Empty space beside the native tabs remains a drag handle.
                 let (_, tab_row) = ui
                     .row()
                     .w_fill()
                     .drag_window()
                     .children_with_response(|ui| {
-                        let tabs = ui.tabs(&mut self.tab, &tab_options).line();
-                        if tabs.response().changed() {
-                            tab_changed = true;
-                        }
+                        let response = ui.tabs(&mut self.tab, &tab_options).response();
+                        tab_changed |= response.changed();
+                        other_focus |= response.focused();
                         ui.spacer();
                     });
                 // A tab is a button inside the strip, not the strip itself, so a
@@ -389,80 +430,119 @@ impl Desktop {
                     other_focus = true;
                 }
 
-                ui.row()
-                    .w_fill()
-                    .h(band)
-                    .items_center()
-                    .gap(gap)
-                    .children(|ui| {
-                        let response = ui.checkbox(&mut self.chips.in_app, "应用").response();
-                        if response.changed() {
-                            filter_changed = true;
-                        }
+                ui.card().gap(gap).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .h(theme.control_height_sm)
+                        .gap(gap)
+                        .children(|ui| {
+                            let response = ui
+                                .toggle(&mut self.chips.in_app, "应用")
+                                .small()
+                                .outline()
+                                .tooltip("同时搜索来源程序；下次打开仍保留")
+                                .response();
+                            filter_control_changed |= response.changed();
+                            other_focus |= response.focused();
 
-                        let response = ui.checkbox(&mut self.chips.in_title, "标题").response();
-                        if response.changed() {
-                            filter_changed = true;
-                        }
+                            let response = ui
+                                .toggle(&mut self.chips.in_title, "标题")
+                                .small()
+                                .outline()
+                                .tooltip("同时搜索复制时的窗口标题；下次打开仍保留")
+                                .response();
+                            filter_control_changed |= response.changed();
+                            other_focus |= response.focused();
+                            ui.spacer();
 
-                        let response = ui
-                            .select(&mut self.chips.kind, &KIND_OPTIONS)
-                            .small()
-                            .w(kind_width)
-                            .response();
-                        if response.changed() {
-                            filter_changed = true;
-                        }
-                        if response.clicked() {
-                            other_focus = true;
-                        }
+                            ui.row().gap(gap * 0.5).children(|ui| {
+                                ui.icon(IconName::Filter)
+                                    .size(theme.font_size_sm + 2.0)
+                                    .text_color(theme.muted_foreground)
+                                    .tooltip("记录类型");
+                                let response = ui
+                                    .select(&mut self.chips.kind, &KIND_OPTIONS)
+                                    .small()
+                                    .w(kind_width)
+                                    .response();
+                                filter_control_changed |= response.changed();
+                                other_focus |= response.focused() || response.clicked();
+                            });
+                            ui.row().gap(gap * 0.5).children(|ui| {
+                                ui.icon(IconName::Clock)
+                                    .size(theme.font_size_sm + 2.0)
+                                    .text_color(theme.muted_foreground)
+                                    .tooltip("记录时间");
+                                let response = ui
+                                    .select(&mut self.chips.time, &TIME_OPTIONS)
+                                    .small()
+                                    .w(time_width)
+                                    .response();
+                                filter_control_changed |= response.changed();
+                                other_focus |= response.focused() || response.clicked();
+                            });
+                        });
 
-                        let response = ui
-                            .select(&mut self.chips.time, &TIME_OPTIONS)
-                            .small()
-                            .w(time_width)
-                            .response();
-                        if response.changed() {
-                            filter_changed = true;
-                        }
-                        if response.clicked() {
-                            other_focus = true;
-                        }
+                    ui.row()
+                        .w_fill()
+                        .h(theme.control_height)
+                        .gap(gap)
+                        .children(|ui| {
+                            let show_hints = ui.available_width()
+                                >= theme.font_size * 26.0 + theme.spacing * 10.0;
+                            let (_, search_field) = ui
+                                .row()
+                                .w_fill()
+                                .h(theme.control_height)
+                                .children_with_response(|ui| {
+                                    // Keep the list's IME host immediately beside search.
+                                    list_focus_response =
+                                        Some(ui.canvas(0, 0).focusable().ime().paint(|_| {}));
+                                    let response = ui
+                                        .text_input(&mut self.query)
+                                        .placeholder("搜索内容")
+                                        .icon(IconName::Search)
+                                        .clearable()
+                                        .autofocus()
+                                        .response();
+                                    search_response = Some(response);
+                                    filter_changed |= response.changed();
+                                });
+                            // Icons and the clear button are separate widgets;
+                            // wheel and press over any of them belong to search.
+                            search_group_hovered = search_field.hovered();
 
-                        // The list's focus target, and its IME host: after a row
-                        // click the keyboard belongs to the list, and Chinese
-                        // typing starts a composition here before the text lands
-                        // in the query beside it. Zero-sized, so it only gives
-                        // the candidate window a place by the search box.
-                        list_focus_response = Some(ui.canvas(0, 0).focusable().ime().paint(|_| {}));
-
-                        let search = ui
-                            .text_input(&mut self.query)
-                            .placeholder("搜索内容 · 左侧按钮可筛选")
-                            .autofocus();
-                        let response = search.response();
-                        search_response = Some(response);
-                        if response.changed() {
-                            filter_changed = true;
-                        }
-
-                        if ui.button("?").small().clicked() {
-                            // Leave the search as the logical owner: the help
-                            // dialog takes real focus while open, and after it
-                            // closes the next keystroke should search again.
-                            action = Some(Action::Help);
-                        }
-
-                        // The zero-sized canvas has no box of its own; give the
-                        // candidate window a one-pixel caret at its left edge.
-                        if let Some(response) = list_focus_response {
-                            if ui.ime_on(&response).is_some() {
-                                ui.set_ime_caret(&response, Rect::new(0.0, 0.0, 1.0, band));
+                            if ui
+                                .button("搜索帮助")
+                                .icon(IconName::Help)
+                                .icon_only()
+                                .ghost()
+                                .tooltip("搜索语法与筛选说明")
+                                .clicked()
+                            {
+                                action = Some(Action::Help);
                             }
-                        }
-                    });
+                            if show_hints {
+                                ui.row().gap(gap * 0.5).text_sm().muted().children(|ui| {
+                                    ui.kbd("Enter");
+                                    ui.text("粘贴");
+                                    ui.kbd("Esc");
+                                    ui.text("关闭");
+                                });
+                            }
+                            if let Some(response) = list_focus_response {
+                                if ui.ime_on(&response).is_some() {
+                                    ui.set_ime_caret(
+                                        &response,
+                                        Rect::new(0.0, 0.0, 1.0, theme.control_height),
+                                    );
+                                }
+                            }
+                        });
+                });
             });
 
+        filter_changed |= filter_control_changed;
         if tab_changed || filter_changed {
             self.needs_refresh = true;
             self.selected.clear();
@@ -531,7 +611,8 @@ impl Desktop {
             // A control picked with the pointer hands the keyboard back to the
             // search box. Reached with Tab, it keeps the keyboard so Space and
             // the arrow keys keep working on it.
-            let pointer_choice = (filter_changed || tab_changed) && ui.input().pressed;
+            // Native toggles and menu choices activate on release, not press.
+            let pointer_choice = (filter_control_changed || tab_changed) && ui.input().released;
             if tab_clicked || pointer_choice {
                 ui.focus(&response);
                 self.search_focused = true;
@@ -541,11 +622,11 @@ impl Desktop {
                 self.list_focused = false;
             } else if self.list_focused {
                 self.search_focused = false;
-            } else if response.focused() {
-                self.search_focused = true;
+            } else {
+                self.search_focused = response.focused();
             }
 
-            if response.hovered() && ui.input().pressed {
+            if search_group_hovered && ui.input().pressed {
                 self.search_focused = true;
                 self.list_focused = false;
             }
@@ -553,7 +634,7 @@ impl Desktop {
             // The wheel over the search box scrolls the history, as the Win32
             // popup did; the list is above the pointer, so it never sees this.
             let scroll = ui.input().scroll;
-            if response.hovered()
+            if search_group_hovered
                 && scroll != 0.0
                 && (self.list_focused || self.search_focused)
                 && !dialog_open
@@ -825,6 +906,27 @@ impl Desktop {
     }
 }
 
+/// `List` grows one text line itself; reserve the second line and actual
+/// glyph extents here. Even heights preserve its native rounding.
+fn popup_row_heights(theme: &Theme, content_height: f32) -> (f32, f32) {
+    let base = theme.with_text_scale(1.0);
+    let row_height = ((ROW_HEIGHT + theme.font_size_sm - base.font_size_sm) / 2.0).ceil() * 2.0;
+    let native_growth = theme.row_height - base.row_height;
+    let painted = ((row_height + native_growth).max(content_height) / 2.0).ceil() * 2.0;
+    (painted - native_growth, painted)
+}
+
+/// List / separator / tabs / card: three outer gaps, and two controls plus
+/// one gap inside the native card. The card's own padding and border are not
+/// extra: its height includes both.
+fn popup_chrome_height(theme: &Theme) -> f32 {
+    let gap = theme.spacing * 0.75;
+    let outer_pad = theme.spacing * 1.5;
+    let card_height =
+        theme.spacing * 2.0 + 2.0 + theme.control_height_sm + gap + theme.control_height;
+    outer_pad * 2.0 + gap * 3.0 + 1.0 + theme.control_height + card_height
+}
+
 /// The list is as tall as the rows it holds, up to the space between the tab
 /// strip and the top padding. An empty list keeps the whole space so the hint
 /// does not sit under the search box.
@@ -895,7 +997,7 @@ fn text_runs(
     });
 
     let paragraph = if meta { paragraph.text_sm() } else { paragraph };
-    paragraph.line_clamp(1);
+    paragraph.truncate();
 }
 
 fn raw_key(ui: &Ui<'_>, key: Key) -> bool {
@@ -904,6 +1006,42 @@ fn raw_key(ui: &Ui<'_>, key: Key) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_controls_leave_history_room_at_the_original_minimum() {
+        let theme = Theme::dark().with_font_size(super::super::UI_FONT_SIZE);
+        let (_, row_step) = popup_row_heights(&theme, 45.0);
+        assert_eq!(row_step, ROW_HEIGHT);
+        let available = super::super::POPUP_MIN_HEIGHT - popup_chrome_height(&theme);
+        assert!(available >= row_step * 2.0);
+        assert!(list_layout(300, available, row_step).1 >= 2);
+    }
+
+    #[test]
+    fn two_line_rows_and_short_lists_follow_accessibility_text_size() {
+        let base = Theme::dark().with_font_size(super::super::UI_FONT_SIZE);
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let theme = base.with_text_scale(scale);
+            let content_height = (theme.font_size * 4.0 / 3.0).ceil()
+                + (theme.font_size_sm * 4.0 / 3.0).ceil()
+                + theme.spacing * 0.75 * 1.25;
+            let (row_height, row_step) = popup_row_heights(&theme, content_height);
+            assert!(row_step >= content_height);
+            assert_eq!(row_height % 2.0, 0.0);
+            assert_eq!(row_step - row_height, theme.row_height - base.row_height);
+            assert!(
+                row_step
+                    >= ROW_HEIGHT + theme.font_size - base.font_size + theme.font_size_sm
+                        - base.font_size_sm
+            );
+            let chrome = popup_chrome_height(&theme);
+            let window_height = (chrome + row_step * 2.0).max(super::super::POPUP_MIN_HEIGHT);
+            let (height, rows) = list_layout(2, window_height - chrome, row_step);
+            assert_eq!(height, row_step * 2.0);
+            assert_eq!(rows, 2);
+            assert!(height + chrome <= window_height);
+        }
+    }
 
     #[test]
     fn the_list_is_as_tall_as_the_rows_it_holds() {

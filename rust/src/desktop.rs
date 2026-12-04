@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpui::{
-    App, AppControl, Appearance, Bitmap, FontSpec, GenericFamily, Options, Theme, Ui, Waker, Window,
+    App, AppControl, Appearance, Bitmap, FontSpec, GenericFamily, Locale, Options, Theme, Ui,
+    Waker, Window,
 };
 
 use crate::clip::ClipPayload;
@@ -34,8 +35,8 @@ const POPUP_HEIGHT: f32 = 480.0;
 const POPUP_MIN_WIDTH: f32 = 500.0;
 const POPUP_MIN_HEIGHT: f32 = 300.0;
 
-/// One row of the history: two text lines, as the GDI list drew them.
-const ROW_HEIGHT: f32 = 46.0;
+/// One history row: a preview, its source and a little breathing room.
+const ROW_HEIGHT: f32 = 52.0;
 
 /// The row cap the old list used; beyond this a search is the way to find a clip.
 const MAX_RESULTS: usize = 300;
@@ -57,16 +58,15 @@ const THUMB_CACHE_CAP: usize = 160;
 const HINT_WHEN_EMPTY: &str = "没有匹配的记录";
 const LOADING_HINT: &str = "正在加载完整内容 …";
 
-/// What the `?` says. Kept verbatim from the Win32 popup: this is the one place
-/// the whole search syntax can be read without leaving the popup.
+/// The search syntax, available without leaving the popup.
 const HELP_TEXT: &str = "\
 默认只搜记录内容（前 512 字），空格分开的每个词都要命中，顺序和距离随便。
 
-搜索框左边四个按钮：
-  ☑ 应用 / ☑ 标题   勾上后，输入的词也会去搜来源程序（exe 名）和复制那一刻的窗口标题；
-                    勾选会一直记着，不随弹窗关闭重置
-  类型 ▾            点开筛 文本 / 图片 / 文件
-  时间 ▾            点开筛 今天 / 近7天 / 近30天；类型和时间每次打开弹窗会清空
+搜索框上方的筛选栏：
+  应用 / 标题       点亮后，输入的词也会去搜来源程序（exe 名）和复制那一刻的窗口标题；
+                    搜索范围会一直记着，不随弹窗关闭重置
+  全部类型          点开筛 文本 / 图片 / 文件
+  不限时间          点开筛 今天 / 近7天 / 近30天；类型和时间每次打开弹窗会清空
 
 要打字也可以用字段词缀，和按钮、和普通词都能混用：
   app:chrome        来源程序（只存 exe 名）
@@ -103,6 +103,7 @@ fn base_options(title: impl Into<String>) -> Options {
     Options::new(title)
         .theme(theme)
         .appearance(Appearance::Dark)
+        .locale(Locale::zh_cn())
         // The old build asked GDI for this family; GDI always handed back some
         // font, while CPUI needs one that opens. The generic sans-serif keeps an
         // English Windows install (no YaHei) from failing to start.
@@ -208,17 +209,17 @@ impl KindChip {
 }
 
 const KIND_OPTIONS: [(KindChip, &str); 4] = [
-    (KindChip::All, "类型 ▾"),
-    (KindChip::Text, "类型:文本"),
-    (KindChip::Image, "类型:图片"),
-    (KindChip::Files, "类型:文件"),
+    (KindChip::All, "全部类型"),
+    (KindChip::Text, "文本"),
+    (KindChip::Image, "图片"),
+    (KindChip::Files, "文件"),
 ];
 
 const TIME_OPTIONS: [(TimeChip, &str); 4] = [
-    (TimeChip::All, "时间 ▾"),
-    (TimeChip::Today, "时间:今天"),
-    (TimeChip::Seven, "时间:近7天"),
-    (TimeChip::Thirty, "时间:近30天"),
+    (TimeChip::All, "不限时间"),
+    (TimeChip::Today, "今天"),
+    (TimeChip::Seven, "近7天"),
+    (TimeChip::Thirty, "近30天"),
 ];
 
 /// What the four filter controls hold. The two boxes are search *scope* and

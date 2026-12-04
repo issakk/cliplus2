@@ -1,6 +1,6 @@
 //! The clip editor: one multiline field, Ctrl+Enter saves, Esc cancels.
 
-use cpui::{Key, Ui};
+use cpui::{Font, IconName, Key, Theme, Ui};
 
 use super::Desktop;
 use crate::log;
@@ -29,14 +29,11 @@ impl Desktop {
         }
 
         let theme = ui.theme();
-        // A larger system text size makes the fixed eight rows taller than the
-        // default window; a few fewer rows keep the buttons on screen, and the
-        // field scrolls its own text.
-        let rows = if theme.font_size > super::UI_FONT_SIZE * 1.3 {
-            5
-        } else {
-            8
-        };
+        let body = ui.font_system().metrics(Font::ui(theme.font_size));
+        let heading = ui.font_system().metrics(Font::ui(theme.font_size_heading));
+        let line_height = (body.ascent + body.descent).ceil();
+        let heading_height = (heading.ascent + heading.descent).ceil();
+        let window_height = ui.window_size().1;
         let mut save = false;
         let mut cancel = false;
 
@@ -45,29 +42,67 @@ impl Desktop {
                 ui.close_window();
                 return;
             };
+            let (rows, error_height) = editor_layout(
+                window_height,
+                &theme,
+                line_height,
+                heading_height,
+                edit.error.is_some(),
+            );
 
-            ui.column().fill().p(12).gap(8).children(|ui| {
-                if let Some(error) = edit.error.as_deref() {
-                    ui.text(error).text_color(theme.danger);
-                }
-
-                ui.text_input(&mut edit.text)
-                    .multiline(rows)
-                    .w_fill()
-                    .autofocus();
-
-                ui.spacer();
-                ui.text("Ctrl+Enter 保存 · Esc 取消").text_sm().muted();
-
-                ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui.button("取消").clicked() {
-                        cancel = true;
+            ui.column()
+                .fill()
+                .p(theme.spacing * 2.0)
+                .gap(theme.spacing)
+                .children(|ui| {
+                    ui.row().gap(theme.spacing).children(|ui| {
+                        ui.icon(IconName::Edit).text_color(theme.muted_foreground);
+                        ui.heading("编辑记录");
+                    });
+                    ui.card().fill().p(theme.spacing * 1.5).children(|ui| {
+                        ui.text_input(&mut edit.text)
+                            .multiline(rows)
+                            .w_fill()
+                            .autofocus();
+                    });
+                    if let Some(error) = edit.error.as_deref() {
+                        ui.scroll().w_fill().h(error_height).children(|ui| {
+                            ui.alert(error).danger();
+                        });
                     }
-                    if ui.button("保存").primary().clicked() {
-                        save = true;
-                    }
+                    ui.row()
+                        .w_fill()
+                        .h(theme.control_height)
+                        .gap(theme.spacing)
+                        .children(|ui| {
+                            if ui.available_width() >= theme.font_size * 26.0 + theme.spacing * 6.0
+                            {
+                                ui.row()
+                                    .gap(theme.spacing * 0.5)
+                                    .text_sm()
+                                    .muted()
+                                    .children(|ui| {
+                                        ui.kbd("Ctrl+Enter");
+                                        ui.text("保存");
+                                        ui.kbd("Esc");
+                                        ui.text("取消");
+                                    });
+                            }
+                            ui.spacer();
+                            if ui.button("取消").outline().tooltip("Esc 取消").clicked() {
+                                cancel = true;
+                            }
+                            if ui
+                                .button("保存")
+                                .primary()
+                                .icon(IconName::Save)
+                                .tooltip("Ctrl+Enter 保存")
+                                .clicked()
+                            {
+                                save = true;
+                            }
+                        });
                 });
-            });
         }
 
         if cancel {
@@ -117,6 +152,67 @@ impl Desktop {
                 if let Some(edit) = self.edit.as_mut() {
                     edit.error = Some(reason);
                 }
+            }
+        }
+    }
+}
+
+/// Match CPUI's multiline height: first glyph line plus native padding,
+/// then 1.5-em baseline advances. A bounded error scroll never hides Save.
+fn editor_layout(
+    height: f32,
+    theme: &Theme,
+    line: f32,
+    heading: f32,
+    has_error: bool,
+) -> (u32, f32) {
+    let gap = theme.spacing;
+    let chrome = gap * 4.0 + heading + theme.control_height + gap * 2.0 + gap * 3.0 + 2.0;
+    let first_row = line + 2.0 * ((theme.control_height - line) / 2.0).max(2.0);
+    let advance = (theme.font_size * 1.5).max(line).round().max(1.0);
+    let error_height = if has_error {
+        (height - chrome - gap - first_row).clamp(0.0, theme.control_height * 2.0)
+    } else {
+        0.0
+    };
+    let available = height - chrome - error_height - if has_error { gap } else { 0.0 };
+    let rows = 1 + ((available - first_row) / advance).floor().max(0.0) as u32;
+    (rows, error_height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_uses_the_window_height_instead_of_fixed_eight_rows() {
+        let theme = Theme::dark().with_font_size(super::super::UI_FONT_SIZE);
+        assert_eq!(editor_layout(400.0, &theme, 20.0, 26.0, false), (11, 0.0));
+        assert!(editor_layout(700.0, &theme, 20.0, 26.0, false).0 > 11);
+        assert_eq!(editor_layout(340.0, &theme, 20.0, 26.0, true), (5, 68.0));
+    }
+
+    #[test]
+    fn large_text_and_errors_keep_a_text_row_and_footer_visible() {
+        let base = Theme::dark().with_font_size(super::super::UI_FONT_SIZE);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let theme = base.with_text_scale(scale);
+            let line = (theme.font_size * 4.0 / 3.0).ceil();
+            let heading = (theme.font_size_heading * 4.0 / 3.0).ceil();
+            for has_error in [false, true] {
+                let (rows, error_height) = editor_layout(340.0, &theme, line, heading, has_error);
+                assert!(rows >= 1);
+                assert!(error_height <= theme.control_height * 2.0);
+                let first = line + 2.0 * ((theme.control_height - line) / 2.0).max(2.0);
+                let advance = (theme.font_size * 1.5).max(line).round();
+                let chrome = theme.spacing * 9.0 + heading + theme.control_height + 2.0;
+                let used = chrome
+                    + first
+                    + advance * (rows - 1) as f32
+                    + error_height
+                    + if has_error { theme.spacing } else { 0.0 };
+                assert!(used <= 340.0, "scale {scale}, error {has_error}: {used}");
+                assert!(used + advance > 340.0);
             }
         }
     }
