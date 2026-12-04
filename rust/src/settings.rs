@@ -18,6 +18,13 @@ use crate::win;
 const SETTINGS_FILE: &str = "settings.json";
 const MACHINE_ID_FILE: &str = "machine.id";
 
+pub const DEFAULT_UI_FONT_SIZE: u32 = 15;
+pub const MIN_UI_FONT_SIZE: u32 = 10;
+pub const MAX_UI_FONT_SIZE: u32 = 32;
+pub const DEFAULT_UI_FONT_WEIGHT: u32 = 400;
+pub const MIN_UI_FONT_WEIGHT: u32 = 100;
+pub const MAX_UI_FONT_WEIGHT: u32 = 900;
+
 pub fn app_dir() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -75,6 +82,14 @@ pub struct Settings {
 
     #[serde(rename = "RescanSeconds")]
     pub rescan_seconds: u64,
+
+    /// Logical pixels before Windows accessibility text scaling.
+    #[serde(rename = "UiFontSize")]
+    pub ui_font_size: u32,
+
+    /// Native font weight, 100–900; 400 is regular.
+    #[serde(rename = "UiFontWeight")]
+    pub ui_font_weight: u32,
 
     /// Where the popup was last left, in the physical pixels Windows reports.
     /// `None` until it is dragged somewhere: the first open centres on the
@@ -137,6 +152,8 @@ impl Default for Settings {
             max_blob_bytes: 10 * 1024 * 1024,
             inline_text_limit: 8192,
             rescan_seconds: 60,
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
+            ui_font_weight: DEFAULT_UI_FONT_WEIGHT,
             popup_position: None,
             popup_size: None,
             capture_text: true,
@@ -170,6 +187,7 @@ impl Settings {
             Err(_) => Settings::default(),
         };
 
+        settings.normalize_font_preferences();
         settings.app_dir = dir;
         settings.machine_id = load_machine_id(&settings.app_dir);
         let (root, local_only) =
@@ -194,6 +212,13 @@ impl Settings {
         let temp = self.app_dir.join(format!("{SETTINGS_FILE}.tmp"));
         fs::write(&temp, text)?;
         fs::rename(&temp, self.app_dir.join(SETTINGS_FILE))
+    }
+
+    fn normalize_font_preferences(&mut self) {
+        self.ui_font_size = self.ui_font_size.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
+        self.ui_font_weight = self
+            .ui_font_weight
+            .clamp(MIN_UI_FONT_WEIGHT, MAX_UI_FONT_WEIGHT);
     }
 
     /// This machine's private sub-tree. Only this process ever writes here.
@@ -372,6 +397,67 @@ fn fresh_machine_id() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_settings_keep_their_values_and_get_font_defaults() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "Hotkey": "Ctrl+Shift+F9",
+            "MaxBlobBytes": 1048576,
+            "CaptureFiles": false,
+            "PopupSize": [610, 440]
+        }))
+        .unwrap();
+        assert_eq!(settings.hotkey, "Ctrl+Shift+F9");
+        assert_eq!(settings.max_blob_bytes, 1048576);
+        assert!(!settings.capture_files);
+        assert_eq!(settings.popup_size, Some((610, 440)));
+        assert_eq!(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
+        assert_eq!(settings.ui_font_weight, DEFAULT_UI_FONT_WEIGHT);
+    }
+
+    #[test]
+    fn font_preferences_use_stable_json_keys_and_round_trip_custom_weights() {
+        for weight in [100, 400, 617, 650, 900] {
+            let settings = Settings {
+                ui_font_size: 22,
+                ui_font_weight: weight,
+                ..Settings::default()
+            };
+            let json = serde_json::to_value(&settings).unwrap();
+            assert_eq!(json["UiFontSize"].as_u64(), Some(22));
+            assert_eq!(json["UiFontWeight"].as_u64(), Some(u64::from(weight)));
+            let restored: Settings = serde_json::from_value(json).unwrap();
+            assert_eq!(
+                (restored.ui_font_size, restored.ui_font_weight),
+                (22, weight)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_font_values_are_clamped_without_resetting_other_settings() {
+        let mut settings = Settings {
+            hotkey: "Ctrl+F9".to_string(),
+            ui_font_size: 0,
+            ui_font_weight: 50,
+            retention_days: 17,
+            ..Settings::default()
+        };
+        settings.normalize_font_preferences();
+        assert_eq!(
+            (settings.ui_font_size, settings.ui_font_weight),
+            (MIN_UI_FONT_SIZE, MIN_UI_FONT_WEIGHT)
+        );
+        settings.ui_font_size = 50000;
+        settings.ui_font_weight = 70000;
+        settings.normalize_font_preferences();
+        assert_eq!(
+            (settings.ui_font_size, settings.ui_font_weight),
+            (MAX_UI_FONT_SIZE, MAX_UI_FONT_WEIGHT)
+        );
+        assert_eq!(settings.hotkey, "Ctrl+F9");
+        assert_eq!(settings.retention_days, 17);
+    }
+
     /// The settings window writes what `text` produces and the save path reads
     /// it back through `parse_hotkey`, so the two have to agree — and the
     /// bare-key rule is what stops a hotkey from eating a whole key.
@@ -380,7 +466,10 @@ mod tests {
         for spelling in ["Win+Alt+V", "Ctrl+Shift+F9", "F5", "Ctrl+0"] {
             let parsed = parse_hotkey(spelling).unwrap_or_else(|| panic!("{spelling}"));
             assert_eq!(parsed.text(), spelling);
-            assert_eq!(parse_hotkey(&parsed.text()).map(Hotkey::text), Some(parsed.text()));
+            assert_eq!(
+                parse_hotkey(&parsed.text()).map(Hotkey::text),
+                Some(parsed.text())
+            );
         }
 
         assert_eq!(

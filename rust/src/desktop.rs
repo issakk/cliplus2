@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpui::{
-    App, AppControl, Appearance, Bitmap, FontSpec, GenericFamily, Locale, Options, Theme, Ui,
-    Waker, Window,
+    App, AppControl, Appearance, Bitmap, FontKind, FontSet, FontSpec, FontStack, FontWeight,
+    FontWeights, GenericFamily, Locale, Options, Theme, Ui, Waker, Window,
 };
 
 use crate::clip::ClipPayload;
@@ -26,8 +26,9 @@ use crate::settings;
 use crate::store::{BinPreview, DupeScan, MachineTab, Store, UsageScan};
 use crate::win;
 
-/// The UI font size the layouts are written for, in logical pixels.
-const UI_FONT_SIZE: f32 = 15.0;
+/// Default font size used by layout regression tests.
+#[cfg(test)]
+const UI_FONT_SIZE: f32 = settings::DEFAULT_UI_FONT_SIZE as f32;
 
 /// The popup's size and minimum, both in logical pixels at 96 DPI.
 const POPUP_WIDTH: f32 = 620.0;
@@ -95,27 +96,39 @@ pub(super) fn edit_window() -> Window {
     Window::named("edit")
 }
 
-/// Options shared by every window: dark, the same font as the old build, and
-/// the system text size. Window-specific size and frame settings are added by
-/// each opener.
-fn base_options(title: impl Into<String>) -> Options {
-    let theme = Theme::dark().with_font_size(UI_FONT_SIZE);
-    Options::new(title)
-        .theme(theme)
+/// One native font set for the app. The preview has a normal baseline so
+/// entered weights stay absolute even when the UI itself starts heavier.
+fn font_options(title: impl Into<String>, size: u32, weight: u32) -> (Options, FontKind) {
+    let size = size.clamp(settings::MIN_UI_FONT_SIZE, settings::MAX_UI_FONT_SIZE);
+    let weight = weight.clamp(settings::MIN_UI_FONT_WEIGHT, settings::MAX_UI_FONT_WEIGHT);
+    let mut fonts = FontSet::default();
+    // Keep the existing Chinese family and the no-YaHei fallback.
+    fonts.ui = vec![
+        FontSpec::Name("Microsoft YaHei UI".to_string()),
+        FontSpec::Name("Microsoft YaHei".to_string()),
+        FontSpec::Generic(GenericFamily::SystemUi),
+    ];
+    fonts.weights = FontWeights::uniform(FontWeight(weight as u16));
+    fonts.cjk_language = Some("zh-cn".to_string());
+    let preview_stack = FontStack::proportional(fonts.ui.clone()).weight(FontWeight::NORMAL);
+    let preview = fonts.add(preview_stack);
+    let options = Options::new(title)
+        .theme(Theme::dark().with_font_size(size as f32))
         .appearance(Appearance::Dark)
         .locale(Locale::zh_cn())
-        // The old build asked GDI for this family; GDI always handed back some
-        // font, while CPUI needs one that opens. The generic sans-serif keeps an
-        // English Windows install (no YaHei) from failing to start.
-        .font(FontSpec::Name("Microsoft YaHei UI".to_string()))
-        .font(FontSpec::Name("Microsoft YaHei".to_string()))
-        .font(FontSpec::Generic(GenericFamily::SystemUi))
+        .fonts(fonts);
+    (options, preview)
 }
 
-/// The options the CPUI event loop starts with. Every window is opened by the
-/// app itself, so this only carries the shared look.
-pub fn app_options() -> Options {
-    base_options("ClipPlus")
+fn base_options(title: impl Into<String>) -> Options {
+    let current = crate::current_settings().unwrap_or_default();
+    font_options(title, current.ui_font_size, current.ui_font_weight).0
+}
+
+/// Fonts are shared by every renderer, and loaded by CPUI at startup.
+pub fn app_options() -> (Options, FontKind) {
+    let current = crate::current_settings().unwrap_or_default();
+    font_options("ClipPlus", current.ui_font_size, current.ui_font_weight)
 }
 
 // --------------------------------------------------------------------- events
@@ -259,11 +272,21 @@ pub(super) struct SettingsDraft {
     max_blob_mb: u32,
     inline_limit: u32,
     rescan: u32,
+    font_size: u32,
+    font_weight: u32,
     capture_text: bool,
     capture_images: bool,
     capture_files: bool,
     write_blobs: bool,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(super) enum SettingsPage {
+    #[default]
+    General,
+    Capture,
+    Fonts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -378,6 +401,8 @@ pub struct Desktop {
     edit: Option<EditState>,
 
     settings: SettingsDraft,
+    settings_page: SettingsPage,
+    font_preview: FontKind,
     settings_focus: bool,
     settings_seen: bool,
     recording: bool,
@@ -395,7 +420,12 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(store: Arc<Store>, events: Receiver<Event>, tx: Sender<Event>) -> Desktop {
+    pub fn new(
+        store: Arc<Store>,
+        events: Receiver<Event>,
+        tx: Sender<Event>,
+        font_preview: FontKind,
+    ) -> Desktop {
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         // One worker, serially reading payloads and decoding thumbnails. The
         // reads can be OneDrive placeholders, so they must never happen on the
@@ -482,6 +512,8 @@ impl Desktop {
             modal: false,
             edit: None,
             settings: SettingsDraft::default(),
+            settings_page: SettingsPage::General,
+            font_preview,
             settings_focus: false,
             settings_seen: false,
             recording: false,
@@ -659,11 +691,12 @@ impl Desktop {
         self.settings_focus_pending = true;
         self.opened_this_update = true;
         log::info("settings window opening");
-        let (x, y) = centered_on_cursor(640.0, 560.0);
+        let (x, y) = centered_on_cursor(740.0, 620.0);
         let options = base_options("ClipPlus 设置")
-            .size(640, 560)
+            .size(740, 620)
+            .min_size(600, 480)
             .position(x, y)
-            .resizable(false);
+            .resizable(true);
         app.open_window(settings_window(), options);
     }
 
@@ -679,12 +712,15 @@ impl Desktop {
             max_blob_mb: (current.max_blob_bytes / (1024 * 1024)) as u32,
             inline_limit: current.inline_text_limit as u32,
             rescan: current.rescan_seconds as u32,
+            font_size: current.ui_font_size,
+            font_weight: current.ui_font_weight,
             capture_text: current.capture_text,
             capture_images: current.capture_images,
             capture_files: current.capture_files,
             write_blobs: current.write_blobs,
             error: None,
         };
+        self.settings_page = SettingsPage::General;
         self.settings_focus = false;
         self.recording = false;
     }
@@ -1648,6 +1684,37 @@ pub(super) fn command_key(ui: &Ui<'_>, key: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_fonts_keep_preview_weights_independent() {
+        let (options, preview) = font_options("ClipPlus", 22, 650);
+        assert_eq!(options.themes.0.font_size, 22.0);
+        assert_eq!(options.themes.1.font_size, 22.0);
+        assert_eq!(options.fonts.weights.ui, FontWeight(650));
+        assert_eq!(options.fonts.weights.mono, FontWeight(650));
+        let FontKind::Custom(index) = preview else {
+            panic!("preview must have its own font stack");
+        };
+        let stack = &options.fonts.stacks[usize::from(index)];
+        assert_eq!(stack.weight, Some(FontWeight::NORMAL));
+        assert_eq!(stack.fonts, options.fonts.ui);
+    }
+
+    #[test]
+    fn font_options_bound_untrusted_values_before_native_conversion() {
+        let (small, _) = font_options("ClipPlus", 0, 0);
+        assert_eq!(small.themes.0.font_size, settings::MIN_UI_FONT_SIZE as f32);
+        assert_eq!(
+            small.fonts.weights.ui,
+            FontWeight(settings::MIN_UI_FONT_WEIGHT as u16)
+        );
+        let (large, _) = font_options("ClipPlus", u32::MAX, u32::MAX);
+        assert_eq!(large.themes.0.font_size, settings::MAX_UI_FONT_SIZE as f32);
+        assert_eq!(
+            large.fonts.weights.ui,
+            FontWeight(settings::MAX_UI_FONT_WEIGHT as u16)
+        );
+    }
 
     fn work_area() -> win::RECT {
         win::RECT {

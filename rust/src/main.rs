@@ -89,10 +89,11 @@ fn main() {
     // It reaches the UI through this queue. `Desktop::update` starts it on the
     // first pass, after CPUI has created its event loop and set DPI awareness.
     let (events_tx, events_rx) = channel();
-    let app = desktop::Desktop::new(Arc::clone(&store), events_rx, events_tx);
+    let (options, font_preview) = desktop::app_options();
+    let app = desktop::Desktop::new(Arc::clone(&store), events_rx, events_tx, font_preview);
 
     log::info("entering CPUI event loop");
-    let result = cpui::run_in_background(desktop::app_options(), app);
+    let result = cpui::run_in_background(options, app);
     if result.is_err() {
         // The event loop never started, so the platform thread is still waiting
         // for its own quit message.

@@ -430,7 +430,7 @@ impl Desktop {
                     other_focus = true;
                 }
 
-                ui.card().gap(gap).children(|ui| {
+                ui.card().p(control_pad).gap(gap).children(|ui| {
                     ui.row()
                         .w_fill()
                         .h(theme.control_height_sm)
@@ -917,8 +917,7 @@ fn popup_row_heights(theme: &Theme, content_height: f32) -> (f32, f32) {
 }
 
 /// List / separator / tabs / card: three outer gaps, and two controls plus
-/// one gap inside the native card. The card's own padding and border are not
-/// extra: its height includes both.
+/// one gap inside the card. Match its explicit one-spacing padding and border.
 fn popup_chrome_height(theme: &Theme) -> f32 {
     let gap = theme.spacing * 0.75;
     let outer_pad = theme.spacing * 1.5;
@@ -1006,6 +1005,7 @@ fn raw_key(ui: &Ui<'_>, key: Key) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings;
 
     #[test]
     fn native_controls_leave_history_room_at_the_original_minimum() {
@@ -1040,6 +1040,32 @@ mod tests {
             assert_eq!(height, row_step * 2.0);
             assert_eq!(rows, 2);
             assert!(height + chrome <= window_height);
+        }
+    }
+
+    #[test]
+    fn custom_font_sizes_keep_both_lines_and_the_dock_in_budget() {
+        for size in [
+            settings::MIN_UI_FONT_SIZE,
+            15,
+            22,
+            settings::MAX_UI_FONT_SIZE,
+        ] {
+            let base = Theme::dark().with_font_size(size as f32);
+            for scale in [1.0, 1.5, 2.0, 3.0] {
+                let theme = base.with_text_scale(scale);
+                let content = (theme.font_size * 4.0 / 3.0).ceil()
+                    + (theme.font_size_sm * 4.0 / 3.0).ceil()
+                    + theme.spacing * 0.75 * 1.25;
+                let (declared, painted) = popup_row_heights(&theme, content);
+                assert!(painted >= content);
+                assert_eq!(painted - declared, theme.row_height - base.row_height);
+                let chrome = popup_chrome_height(&theme);
+                let window = (chrome + painted * 2.0).max(super::super::POPUP_MIN_HEIGHT);
+                let (list, rows) = list_layout(2, window - chrome, painted);
+                assert_eq!(rows, 2);
+                assert!(list + chrome <= window);
+            }
         }
     }
 

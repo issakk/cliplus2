@@ -1,10 +1,16 @@
-//! The settings window: the same fields as the Win32 dialog, in a CPUI form.
+//! Native settings pages and a draft-only typography preview.
 
-use cpui::{IconName, Key, Rect, Ui};
+use cpui::{FontWeight, IconName, Key, Rect, Theme, Ui};
 
-use super::{base_options, cleanup_window, Desktop};
+use super::{base_options, cleanup_window, Desktop, SettingsPage};
 use crate::log;
 use crate::settings::{self, Hotkey};
+
+const PAGE_OPTIONS: [(SettingsPage, &str); 3] = [
+    (SettingsPage::General, "常规"),
+    (SettingsPage::Capture, "记录与存储"),
+    (SettingsPage::Fonts, "字体"),
+];
 
 impl Desktop {
     pub(super) fn settings_ui(&mut self, ui: &mut Ui<'_>) {
@@ -20,7 +26,9 @@ impl Desktop {
         let active = crate::win::is_no_activate(foreground)
             || (crate::win::window_process_id(foreground) == std::process::id()
                 && crate::win::window_text(foreground) == "ClipPlus 设置");
-        if !active && (self.recording || self.settings_focus) {
+        if (!active || self.settings_page != SettingsPage::General)
+            && (self.recording || self.settings_focus)
+        {
             self.recording = false;
             self.settings_focus = false;
             crate::apply_hotkey();
@@ -44,7 +52,7 @@ impl Desktop {
                     }
                     None => {
                         self.settings.error = Some(
-                            "这个组合不能用：至少需要一个修饰键，只有 F1-F12 能单独使用。"
+                            "这个组合不能用：至少需要一个修饰键，只有 F1-F24 能单独使用。"
                                 .to_string(),
                         );
                     }
@@ -65,130 +73,69 @@ impl Desktop {
         let was_recording = self.recording;
         let mut record_rect: Option<Rect> = None;
         let gap = theme.spacing * 1.5;
+        let error_limit = (theme.control_height * 3.0).min(ui.window_size().1 * 0.25);
         ui.column()
             .fill()
             .p(theme.spacing * 2.0)
             .gap(gap)
             .children(|ui| {
-                ui.row().gap(theme.spacing).children(|ui| {
-                    ui.icon(IconName::Settings).size(theme.font_size_title);
-                    ui.title("ClipPlus 设置");
-                });
-
-                ui.scroll().fill().gap(gap).children(|ui| {
-                    ui.card().p(gap).children(|ui| {
-                        ui.heading("快捷键与同步");
-                        ui.form().children(|ui| {
-                            ui.field("热键")
-                                .description("点录制按下组合键，或直接输入；保存后立即生效")
-                                .children(|ui| {
-                                    if self.recording {
-                                        let (_, row) = ui
-                                            .row()
-                                            .w_fill()
-                                            .gap(theme.spacing)
-                                            .children_with_response(|ui| {
-                                                ui.text("按下组合键…（Esc 取消）")
-                                                    .muted()
-                                                    .truncate();
-                                                if ui.button("取消").small().clicked() {
-                                                    self.recording = false;
-                                                    self.settings_focus = false;
-                                                    crate::apply_hotkey();
-                                                }
-                                            });
-                                        record_rect = Some(row.rect());
-                                    } else {
-                                        ui.row().w_fill().gap(theme.spacing).children(|ui| {
-                                            let response = ui
-                                                .text_input(&mut self.settings.hotkey)
-                                                .icon(IconName::Keyboard)
-                                                .response();
-
-                                            if active && response.focused() && !self.settings_focus
-                                            {
-                                                crate::suspend_hotkey();
-                                                self.settings_focus = true;
-                                            }
-                                            if (!active || !response.focused())
-                                                && self.settings_focus
-                                            {
-                                                crate::apply_hotkey();
-                                                self.settings_focus = false;
-                                            }
-
-                                            if ui.button("录制").outline().clicked() {
-                                                self.recording = true;
-                                                if !self.settings_focus {
-                                                    crate::suspend_hotkey();
-                                                    self.settings_focus = true;
-                                                }
-                                                self.settings.error = None;
-                                            }
-                                        });
-                                    }
-                                });
-
-                            ui.field("同步目录")
-                                .description("留空 = 自动查找；更改后需重启")
-                                .children(|ui| {
-                                    ui.text_input(&mut self.settings.sync_root)
-                                        .icon(IconName::Folder)
-                                        .placeholder("自动查找同步目录");
-                                });
+                ui.scroll()
+                    .fill()
+                    .p(theme.spacing * 0.5)
+                    .gap(gap)
+                    .children(|ui| {
+                        ui.row().w_fill().gap(theme.spacing).children(|ui| {
+                            ui.icon(IconName::Settings).size(theme.font_size_title);
+                            ui.title("设置");
+                            ui.spacer();
+                            ui.text("仅影响本机").text_sm().muted();
                         });
-                    });
-
-                    ui.card().p(gap).children(|ui| {
-                        ui.heading("存储策略");
-                        ui.grid(theme.font_size * 14.0).gap(gap).children(|ui| {
-                            ui.field("保留天数")
-                                .description("天；0 = 不清理")
-                                .children(|ui| {
-                                    ui.number_input(&mut self.settings.retention_days, 0..=36500);
-                                });
-                            ui.field("单条上限").description("MB").children(|ui| {
-                                ui.number_input(&mut self.settings.max_blob_mb, 1..=10240);
-                            });
-                            ui.field("内联文本上限").description("字符").children(|ui| {
-                                ui.number_input(&mut self.settings.inline_limit, 0..=1_000_000);
-                            });
-                            ui.field("重扫间隔").description("秒").children(|ui| {
-                                ui.number_input(&mut self.settings.rescan, 10..=86_400);
-                            });
-                        });
-                        ui.text("以上存储设置在重启后生效").text_sm().muted();
-                    });
-
-                    ui.card().p(gap).children(|ui| {
-                        ui.heading("记录内容");
-                        ui.grid(theme.font_size * 14.0)
-                            .gap(theme.spacing)
+                        let page_changed = ui
+                            .scroll()
+                            .flex_row()
+                            .w_fill()
+                            .h(theme.control_height + theme.spacing)
+                            .p(theme.spacing * 0.5)
                             .children(|ui| {
-                                ui.switch(&mut self.settings.capture_text, "记录文本");
-                                ui.switch(&mut self.settings.capture_images, "记录图片");
-                                ui.switch(&mut self.settings.capture_files, "记录文件");
-                                ui.switch(&mut self.settings.write_blobs, "超限写 .bin");
+                                ui.tabs(&mut self.settings_page, &PAGE_OPTIONS).changed()
                             });
-                        ui.text(
-                            "记录开关保存后立即生效；关闭「超限写 .bin」会直接丢弃超长文本和图片。",
-                        )
-                        .text_sm()
-                        .muted();
+                        if page_changed && (self.recording || self.settings_focus) {
+                            // A hidden hotkey field cannot report lost focus.
+                            self.recording = false;
+                            self.settings_focus = false;
+                            crate::apply_hotkey();
+                        }
+                        let page = self.settings_page;
+                        ui.card().p(gap).children(|ui| {
+                            ui.column().w_fill().gap(gap).children(|ui| {
+                                ui.key(page, |ui| match page {
+                                    SettingsPage::General => {
+                                        record_rect = self.settings_general_ui(ui, active);
+                                    }
+                                    SettingsPage::Capture => self.settings_capture_ui(ui),
+                                    SettingsPage::Fonts => self.settings_fonts_ui(ui),
+                                });
+                            });
+                        });
                     });
-                });
 
                 if let Some(error) = self.settings.error.as_deref() {
-                    ui.scroll()
-                        .w_fill()
-                        .max_h(theme.control_height * 3.0)
-                        .children(|ui| {
-                            ui.alert(error).danger();
-                        });
+                    ui.scroll().w_fill().max_h(error_limit).children(|ui| {
+                        ui.alert(error).danger();
+                    });
                 }
 
                 ui.row().w_fill().gap(theme.spacing).children(|ui| {
-                    if ui.button("清理…").ghost().icon(IconName::Trash).clicked() {
+                    let compact =
+                        ui.available_width() < theme.font_size * 11.0 + theme.spacing * 15.0;
+                    if ui
+                        .button("清理…")
+                        .ghost()
+                        .icon(IconName::Trash)
+                        .when(compact, |button| button.icon_only())
+                        .tooltip("清理历史记录")
+                        .clicked()
+                    {
                         self.cleanup_seen = true;
                         let (x, y) = super::centered_on_cursor(680.0, 660.0);
                         let options = base_options("ClipPlus 清理")
@@ -213,12 +160,25 @@ impl Desktop {
 
                     ui.spacer();
 
-                    if ui.button("取消").outline().clicked() {
+                    if ui
+                        .button("取消")
+                        .outline()
+                        .when(compact, |button| button.icon(IconName::Close).icon_only())
+                        .tooltip("取消（Esc）")
+                        .clicked()
+                    {
                         self.settings_focus = false;
                         crate::apply_hotkey();
                         ui.close_window();
                     }
-                    if ui.button("保存").primary().icon(IconName::Save).clicked() {
+                    if ui
+                        .button("保存")
+                        .primary()
+                        .icon(IconName::Save)
+                        .when(compact, |button| button.icon_only())
+                        .tooltip("保存设置")
+                        .clicked()
+                    {
                         self.save_settings(ui);
                         ui.request_repaint();
                     }
@@ -238,15 +198,263 @@ impl Desktop {
         }
     }
 
+    fn settings_general_ui(&mut self, ui: &mut Ui<'_>, active: bool) -> Option<Rect> {
+        let theme = ui.theme();
+        let mut record_rect = None;
+        ui.heading("快捷键与同步");
+        ui.column()
+            .w_fill()
+            .gap(theme.spacing * 1.5)
+            .children(|ui| {
+                ui.field("热键")
+                    .description("点录制按下组合键，或直接输入；保存后立即生效")
+                    .children(|ui| {
+                        if self.recording {
+                            let (_, row) = ui
+                                .row()
+                                .w_fill()
+                                .gap(theme.spacing)
+                                .children_with_response(|ui| {
+                                    ui.text("按下组合键…（Esc 取消）").muted().truncate();
+                                    if ui.button("取消").small().clicked() {
+                                        self.recording = false;
+                                        self.settings_focus = false;
+                                        crate::apply_hotkey();
+                                    }
+                                });
+                            record_rect = Some(row.rect());
+                        } else {
+                            let stacked = ui.available_width() < theme.font_size * 16.0;
+                            ui.row()
+                                .w_fill()
+                                .gap(theme.spacing)
+                                .when(stacked, |row| row.flex_col().items_stretch())
+                                .children(|ui| {
+                                    let response = ui
+                                        .text_input(&mut self.settings.hotkey)
+                                        .icon(IconName::Keyboard)
+                                        .response();
+                                    if active && response.focused() && !self.settings_focus {
+                                        crate::suspend_hotkey();
+                                        self.settings_focus = true;
+                                    }
+                                    if (!active || !response.focused()) && self.settings_focus {
+                                        crate::apply_hotkey();
+                                        self.settings_focus = false;
+                                    }
+                                    if ui.button("录制").outline().clicked() {
+                                        self.recording = true;
+                                        if !self.settings_focus {
+                                            crate::suspend_hotkey();
+                                            self.settings_focus = true;
+                                        }
+                                        self.settings.error = None;
+                                    }
+                                });
+                        }
+                    });
+                ui.field("同步目录")
+                    .description("留空 = 自动查找；更改后需重启")
+                    .children(|ui| {
+                        ui.text_input(&mut self.settings.sync_root)
+                            .icon(IconName::Folder)
+                            .placeholder("自动查找同步目录");
+                    });
+            });
+        record_rect
+    }
+
+    fn settings_capture_ui(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let gap = theme.spacing * 1.5;
+        ui.heading("记录内容");
+        ui.grid(theme.font_size * 14.0)
+            .gap(theme.spacing)
+            .children(|ui| {
+                ui.switch(&mut self.settings.capture_text, "记录文本");
+                ui.switch(&mut self.settings.capture_images, "记录图片");
+                ui.switch(&mut self.settings.capture_files, "记录文件");
+                ui.switch(&mut self.settings.write_blobs, "超限写 .bin");
+            });
+        ui.text("记录开关保存后立即生效；关闭「超限写 .bin」会直接丢弃超长文本和图片。")
+            .text_sm()
+            .muted();
+        ui.separator();
+        ui.heading("存储策略");
+        ui.grid(theme.font_size * 14.0).gap(gap).children(|ui| {
+            ui.field("保留天数")
+                .description("天；0 = 不清理")
+                .children(|ui| {
+                    ui.number_input(&mut self.settings.retention_days, 0..=36500);
+                });
+            ui.field("单条上限").description("MB").children(|ui| {
+                ui.number_input(&mut self.settings.max_blob_mb, 1..=10240);
+            });
+            ui.field("内联文本上限").description("字符").children(|ui| {
+                ui.number_input(&mut self.settings.inline_limit, 0..=1_000_000);
+            });
+            ui.field("重扫间隔").description("秒").children(|ui| {
+                ui.number_input(&mut self.settings.rescan, 10..=86_400);
+            });
+        });
+        ui.text("以上存储设置在重启后生效").text_sm().muted();
+    }
+
+    fn settings_fonts_ui(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let number_width = (theme.font_size * 5.0 + theme.spacing * 4.0).max(110.0);
+        ui.heading("字号与字重");
+        ui.column()
+            .w_fill()
+            .gap(theme.spacing * 1.5)
+            .children(|ui| {
+                ui.field("字号")
+                    .description("10—32 逻辑像素；Windows 文字放大仍会叠加")
+                    .children(|ui| {
+                        let stacked =
+                            ui.available_width() < number_width + theme.control_height * 3.0;
+                        ui.row()
+                            .w_fill()
+                            .gap(theme.spacing)
+                            .when(stacked, |row| row.flex_col().items_stretch())
+                            .children(|ui| {
+                                if ui
+                                    .slider(
+                                        &mut self.settings.font_size,
+                                        settings::MIN_UI_FONT_SIZE..=settings::MAX_UI_FONT_SIZE,
+                                    )
+                                    .step(1)
+                                    .changed()
+                                {
+                                    ui.request_repaint();
+                                }
+                                if ui
+                                    .number_input(
+                                        &mut self.settings.font_size,
+                                        settings::MIN_UI_FONT_SIZE..=settings::MAX_UI_FONT_SIZE,
+                                    )
+                                    .w(number_width)
+                                    .when(stacked, |input| input.w_fill())
+                                    .changed()
+                                {
+                                    ui.request_repaint();
+                                }
+                            });
+                    });
+                ui.field("字重")
+                    .description("100—900；400 为常规，700 为加粗")
+                    .children(|ui| {
+                        let stacked =
+                            ui.available_width() < number_width + theme.control_height * 3.0;
+                        ui.row()
+                            .w_fill()
+                            .gap(theme.spacing)
+                            .when(stacked, |row| row.flex_col().items_stretch())
+                            .children(|ui| {
+                                if ui
+                                    .slider(
+                                        &mut self.settings.font_weight,
+                                        settings::MIN_UI_FONT_WEIGHT..=settings::MAX_UI_FONT_WEIGHT,
+                                    )
+                                    .step(50)
+                                    .changed()
+                                {
+                                    ui.request_repaint();
+                                }
+                                if ui
+                                    .number_input(
+                                        &mut self.settings.font_weight,
+                                        settings::MIN_UI_FONT_WEIGHT..=settings::MAX_UI_FONT_WEIGHT,
+                                    )
+                                    .step(50)
+                                    .w(number_width)
+                                    .when(stacked, |input| input.w_fill())
+                                    .changed()
+                                {
+                                    ui.request_repaint();
+                                }
+                            });
+                    });
+            });
+        let stacked = ui.available_width() < theme.font_size * 15.0;
+        ui.row()
+            .w_fill()
+            .gap(theme.spacing)
+            .when(stacked, |row| row.flex_col().items_start())
+            .children(|ui| {
+                ui.heading("字体预览");
+                if !stacked {
+                    ui.spacer();
+                }
+                if ui
+                    .button("恢复默认")
+                    .small()
+                    .outline()
+                    .icon(IconName::RotateCcw)
+                    .clicked()
+                {
+                    self.settings.font_size = settings::DEFAULT_UI_FONT_SIZE;
+                    self.settings.font_weight = settings::DEFAULT_UI_FONT_WEIGHT;
+                    ui.request_repaint();
+                }
+            });
+        let size = self
+            .settings
+            .font_size
+            .clamp(settings::MIN_UI_FONT_SIZE, settings::MAX_UI_FONT_SIZE);
+        let weight = self
+            .settings
+            .font_weight
+            .clamp(settings::MIN_UI_FONT_WEIGHT, settings::MAX_UI_FONT_WEIGHT);
+        let preview_font = self.font_preview;
+        ui.text(format!("字号 {size} px · 字重 {weight}"))
+            .text_sm()
+            .muted();
+        ui.with_theme(theme.with_font_size(size as f32), |ui| {
+            ui.scroll()
+                .w_fill()
+                .max_h(theme.control_height * 4.0)
+                .children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .p(theme.spacing * 1.5)
+                        .gap(theme.spacing)
+                        .bg_muted()
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.text("ClipPlus  Aa  0123456789")
+                                .font(preview_font)
+                                .font_weight(FontWeight(weight as u16));
+                            ui.text("剪贴板记录与来源信息")
+                                .font(preview_font)
+                                .font_weight(FontWeight(weight as u16));
+                        });
+                });
+        });
+        ui.text("字号保存后立即生效；字重需从托盘退出并重新启动后生效。")
+            .text_sm()
+            .muted();
+    }
+
     fn save_settings(&mut self, ui: &mut Ui<'_>) {
         let Some(mut updated) = crate::current_settings() else {
             self.settings.error = Some("读不到当前设置，未保存。".to_string());
             return;
         };
+        if !(settings::MIN_UI_FONT_SIZE..=settings::MAX_UI_FONT_SIZE)
+            .contains(&self.settings.font_size)
+            || !(settings::MIN_UI_FONT_WEIGHT..=settings::MAX_UI_FONT_WEIGHT)
+                .contains(&self.settings.font_weight)
+        {
+            self.settings_page = SettingsPage::Fonts;
+            self.settings.error = Some("字号须为 10—32，字重须为 100—900，未保存。".to_string());
+            return;
+        }
 
         let previous = updated.clone();
         let typed = self.settings.hotkey.trim().to_string();
         let Some(hotkey) = settings::parse_hotkey(&typed) else {
+            self.settings_page = SettingsPage::General;
             self.settings.error = Some(format!(
                 "热键 “{typed}” 不能用。点「录制」再按组合键，或直接在框里输入；需要至少一个修饰键（Ctrl/Alt/Shift/Win），只有 F1-F24 能单独使用。"
             ));
@@ -256,6 +464,7 @@ impl Desktop {
         let unchanged =
             settings::parse_hotkey(&previous.hotkey).map(Hotkey::text) == Some(hotkey.text());
         if !unchanged && !combination_is_free(hotkey) {
+            self.settings_page = SettingsPage::General;
             self.settings.error = Some(format!(
                 "“{}” 已经被别的程序占用了，换一个组合。",
                 hotkey.text()
@@ -276,6 +485,8 @@ impl Desktop {
         updated.max_blob_bytes = self.settings.max_blob_mb as u64 * 1024 * 1024;
         updated.inline_text_limit = self.settings.inline_limit as usize;
         updated.rescan_seconds = self.settings.rescan as u64;
+        updated.ui_font_size = self.settings.font_size;
+        updated.ui_font_weight = self.settings.font_weight;
         updated.capture_text = self.settings.capture_text;
         updated.capture_images = self.settings.capture_images;
         updated.capture_files = self.settings.capture_files;
@@ -286,7 +497,11 @@ impl Desktop {
             return;
         }
 
+        let font_size = updated.ui_font_size;
         crate::set_settings(updated);
+        // Theme changes are supported live; the shared FontSet's weight is
+        // loaded only at startup, as the font page explains.
+        ui.set_theme(Theme::dark().with_font_size(font_size as f32));
         self.settings_focus = false;
         self.recording = false;
         crate::apply_hotkey();

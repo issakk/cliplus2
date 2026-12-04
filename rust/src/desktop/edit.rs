@@ -3,7 +3,7 @@
 use cpui::{Font, IconName, Key, Theme, Ui};
 
 use super::Desktop;
-use crate::log;
+use crate::{log, win};
 
 impl Desktop {
     pub(super) fn edit_ui(&mut self, ui: &mut Ui<'_>) {
@@ -34,6 +34,12 @@ impl Desktop {
         let line_height = (body.ascent + body.descent).ceil();
         let heading_height = (heading.ascent + heading.descent).ceil();
         let window_height = ui.window_size().1;
+        let has_error = self.edit.as_ref().is_some_and(|edit| edit.error.is_some());
+        grow_editor_for_fonts(
+            ui,
+            theme.font_size * 5.0 + theme.spacing * 14.0,
+            editor_minimum_height(&theme, line_height, heading_height, has_error),
+        );
         let mut save = false;
         let mut cancel = false;
 
@@ -157,6 +163,69 @@ impl Desktop {
     }
 }
 
+/// Enlarge only when the configured font needs it, keeping the whole decorated
+/// window on its monitor. The platform bounds already include the title bar.
+fn grow_editor_for_fonts(ui: &mut Ui<'_>, minimum_width: f32, minimum_height: f32) {
+    let (width, height) = ui.window_size();
+    if minimum_width <= width + 2.0 && minimum_height <= height + 2.0 {
+        return;
+    }
+    let Some((x, y)) = ui.window_position() else {
+        return;
+    };
+    let scale = ui.scale_factor() as f64;
+    let anchor = win::POINT {
+        x: (x as f64 * scale).round() as i32,
+        y: (y as f64 * scale).round() as i32,
+    };
+    let area = win::work_area_at(anchor);
+    let hwnd = win::find_own_visible_window("ClipPlus 编辑");
+    let mut outer = win::RECT::default();
+    let frame = if hwnd != 0 && unsafe { win::GetWindowRect(hwnd, &mut outer) } != 0 {
+        win::client_size(hwnd)
+            .map(|(w, h)| {
+                (
+                    (outer.right - outer.left - w).max(0),
+                    (outer.bottom - outer.top - h).max(0),
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        (0, 0)
+    };
+    let frame_width = (frame.0 as f64 / scale) as f32;
+    let frame_height = (frame.1 as f64 / scale) as f32;
+    let max_width = ((area.right - area.left) as f64 / scale) as f32 - frame_width;
+    let max_height = ((area.bottom - area.top) as f64 / scale) as f32 - frame_height;
+    // Never ask the OS to shrink past its existing minimum size.
+    let target_width = minimum_width.min(max_width.floor()).max(width).ceil();
+    let target_height = minimum_height.min(max_height.floor()).max(height).ceil();
+    if target_width > width + 2.0 || target_height > height + 2.0 {
+        ui.set_window_size(target_width, target_height);
+        let left = (area.left as f64 / scale) as f32;
+        let top = (area.top as f64 / scale) as f32;
+        let right = (area.right as f64 / scale) as f32;
+        let bottom = (area.bottom as f64 / scale) as f32;
+        let nx = x.clamp(left, (right - target_width - frame_width).max(left));
+        let ny = y.clamp(top, (bottom - target_height - frame_height).max(top));
+        if (nx - x).abs() > 2.0 || (ny - y).abs() > 2.0 {
+            ui.set_window_position(nx, ny);
+        }
+    }
+}
+
+fn editor_minimum_height(theme: &Theme, line: f32, heading: f32, has_error: bool) -> f32 {
+    let chrome = theme.spacing * 9.0 + heading + theme.control_height + 2.0;
+    let first_row = line + 2.0 * ((theme.control_height - line) / 2.0).max(2.0);
+    chrome
+        + first_row
+        + if has_error {
+            theme.spacing + theme.control_height
+        } else {
+            0.0
+        }
+}
+
 /// Match CPUI's multiline height: first glyph line plus native padding,
 /// then 1.5-em baseline advances. A bounded error scroll never hides Save.
 fn editor_layout(
@@ -190,6 +259,38 @@ mod tests {
         assert_eq!(editor_layout(400.0, &theme, 20.0, 26.0, false), (11, 0.0));
         assert!(editor_layout(700.0, &theme, 20.0, 26.0, false).0 > 11);
         assert_eq!(editor_layout(340.0, &theme, 20.0, 26.0, true), (5, 68.0));
+    }
+
+    #[test]
+    fn custom_fonts_grow_the_editor_before_hiding_save_or_the_error() {
+        for size in [10, 15, 22, 32] {
+            let base = Theme::dark().with_font_size(size as f32);
+            for scale in [1.0, 1.5, 2.0, 3.0] {
+                let theme = base.with_text_scale(scale);
+                let line = (theme.font_size * 4.0 / 3.0).ceil();
+                let heading = (theme.font_size_heading * 4.0 / 3.0).ceil();
+                for has_error in [false, true] {
+                    let height = editor_minimum_height(&theme, line, heading, has_error).max(340.0);
+                    let (rows, error_height) =
+                        editor_layout(height, &theme, line, heading, has_error);
+                    assert!(rows >= 1);
+                    if has_error {
+                        assert!(error_height >= theme.control_height);
+                    }
+                    let first = line + 2.0 * ((theme.control_height - line) / 2.0).max(2.0);
+                    let advance = (theme.font_size * 1.5).max(line).round();
+                    let used = theme.spacing * 9.0
+                        + heading
+                        + theme.control_height
+                        + 2.0
+                        + first
+                        + advance * (rows - 1) as f32
+                        + error_height
+                        + if has_error { theme.spacing } else { 0.0 };
+                    assert!(used <= height);
+                }
+            }
+        }
     }
 
     #[test]
