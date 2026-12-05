@@ -1659,6 +1659,26 @@ pub fn key_held(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
 }
 
+/// The modifiers held right now, in `RegisterHotKey` flags. Same hardware state
+/// as `key_held`, so it does not depend on which window has the focus or on an
+/// event having been delivered yet.
+pub fn held_modifiers() -> u32 {
+    let mut flags = 0;
+    if key_held(VK_CONTROL as i32) {
+        flags |= MOD_CONTROL;
+    }
+    if key_held(VK_MENU) {
+        flags |= MOD_ALT;
+    }
+    if key_held(VK_SHIFT) {
+        flags |= MOD_SHIFT;
+    }
+    if key_held(VK_LWIN) || key_held(VK_RWIN) {
+        flags |= MOD_WIN;
+    }
+    flags
+}
+
 pub fn register_hotkey(hwnd: HWND, id: i32, modifiers: u32, vk: u32) -> bool {
     unsafe { RegisterHotKey(hwnd, id, modifiers, vk) != 0 }
 }

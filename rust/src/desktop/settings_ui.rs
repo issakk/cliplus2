@@ -1,6 +1,6 @@
 //! Native settings pages and a draft-only typography preview.
 
-use cpui::{FontWeight, IconName, Key, Rect, Theme, Ui};
+use cpui::{FontWeight, IconName, Key, Rect, Ui};
 
 use super::{base_options, cleanup_window, Desktop, SettingsPage};
 use crate::log;
@@ -35,47 +35,36 @@ impl Desktop {
         }
 
         let mut escape_handled = false;
-        if self.recording {
-            if ui.input().keys.contains(&Key::Escape) {
-                self.recording = false;
-                crate::apply_hotkey();
-                self.settings_focus = false;
-                escape_handled = true;
-            } else if let Some(shortcut) = ui.input().shortcuts.last().copied() {
-                match super::hotkey_text(shortcut) {
-                    Some(text) => {
-                        self.settings.hotkey = text;
-                        self.settings.error = None;
-                        self.recording = false;
-                        crate::apply_hotkey();
-                        self.settings_focus = false;
-                    }
-                    None => {
-                        self.settings.error = Some(
-                            "这个组合不能用：至少需要一个修饰键，只有 F1-F24 能单独使用。"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
+        if self.recording
+            && (ui.input().keys.contains(&Key::Escape)
+                || crate::win::key_held(crate::win::VK_ESCAPE))
+        {
+            self.recording = false;
+            crate::apply_hotkey();
+            self.settings_focus = false;
+            escape_handled = true;
         }
 
-        // Any combination pressed while the hotkey row is on screen goes into the
-        // field, not only after 「录制」: Ctrl+Alt+W types nothing, so a user who
-        // clicks the field and presses it would otherwise see no effect at all.
-        // Frame-level on purpose: a field that loses focus between frames cannot
-        // be relied on to report the key.
-        if !self.recording && self.settings_page == SettingsPage::General {
-            let typed = ui
-                .input()
-                .shortcuts
-                .last()
-                .copied()
-                .filter(|shortcut| super::records_typed_hotkey(*shortcut))
-                .and_then(super::hotkey_text);
-            if let Some(typed) = typed {
+        // A combination pressed anywhere in this window goes into the field, not
+        // only after 「录制」. Read from the hardware key state: the window's own
+        // key list never reached this code reliably, which is why Ctrl+Alt+W did
+        // nothing at all.
+        if self.settings_page != SettingsPage::General {
+            // Off the page, the probe is not running: re-prime when it returns so
+            // keys held meanwhile are not mistaken for a fresh press.
+            self.hotkey_probe_ready = false;
+        }
+        // Only while this window is the one being used: the popup can sit on top
+        // of it, and a combination typed there must not become the hotkey.
+        if self.settings_page == SettingsPage::General && active && !escape_handled {
+            if let Some(typed) = self.poll_hotkey_keys() {
                 self.settings.hotkey = typed;
                 self.settings.error = None;
+                if self.recording {
+                    self.recording = false;
+                    self.settings_focus = false;
+                    crate::apply_hotkey();
+                }
             }
         }
 
@@ -359,6 +348,15 @@ impl Desktop {
                             ui.text("读不到字体列表，仍可用系统默认。")
                                 .text_sm()
                                 .muted();
+                        } else {
+                            let chosen = self.settings.font_family.trim().to_string();
+                            let installed = self.font_families.as_deref().unwrap_or_default();
+                            if !chosen.is_empty() && !super::family_available(&chosen, installed) {
+                                ui.alert(format!(
+                                    "本机没有找到「{chosen}」，会回退到微软雅黑。从列表里选一个已安装的字体。"
+                                ))
+                                .warning();
+                            }
                         }
                     });
                 ui.field("字号")
@@ -461,12 +459,23 @@ impl Desktop {
             .font_weight
             .clamp(settings::MIN_UI_FONT_WEIGHT, settings::MAX_UI_FONT_WEIGHT);
         let preview_font = self.font_preview;
-        let current = crate::current_settings()
-            .and_then(|settings| settings.ui_font_family)
+        let saved = crate::current_settings().unwrap_or_default();
+        let live_family = saved
+            .ui_font_family
+            .clone()
             .unwrap_or_else(|| "系统默认".to_string());
-        ui.text(format!("字号 {size} px · 字重 {weight} · 当前 {current}"))
-            .text_sm()
-            .muted();
+        ui.text(format!(
+            "正在使用：{live_family} · {} px · 字重 {}",
+            saved.ui_font_size, saved.ui_font_weight
+        ))
+        .text_sm()
+        .muted();
+        ui.text(format!(
+            "预览：{} px · 字重 {weight}（未保存的字体系列不参与预览）",
+            size
+        ))
+        .text_sm()
+        .muted();
         ui.with_theme(theme.with_font_size(size as f32), |ui| {
             ui.scroll()
                 .w_fill()
@@ -563,10 +572,19 @@ impl Desktop {
         }
 
         let font_size = updated.ui_font_size;
+        let family = updated
+            .ui_font_family
+            .clone()
+            .unwrap_or_else(|| "系统默认".to_string());
+        let weight = updated.ui_font_weight;
         crate::set_settings(updated);
-        // Theme changes are supported live; the shared FontSet's weight is
-        // loaded only at startup, as the font page explains.
-        ui.set_theme(Theme::dark().with_font_size(font_size as f32));
+        // Live: body size only. Take the window's own theme, so the system's text
+        // scale survives; a fresh `Theme::dark()` would silently reset it.
+        let live = ui.theme().with_font_size(font_size as f32);
+        ui.set_theme(live);
+        log::info(&format!(
+            "fonts saved: family={family} size={font_size} weight={weight} (size live, family/weight after restart)"
+        ));
         self.settings_focus = false;
         self.recording = false;
         crate::apply_hotkey();

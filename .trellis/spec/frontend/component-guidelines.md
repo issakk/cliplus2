@@ -76,20 +76,16 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
   this preserves system text scaling. Use the real `FontKind` returned by `FontSet::add`
   for an explicit `FontWeight::NORMAL` preview stack: text weight is a distance from
   its font stack's regular weight, not an absolute override of the global font set.
-- Hotkey recording: 「录制」 records the next combination, and so does pressing one
-  while the General page is shown (`records_typed_hotkey`: Ctrl or Alt must be held, and
-  `Ctrl/⌘` + `A/C/V/X/Z` stay field commands). Capture is frame-level in `settings_ui`,
-  not read off the field's `Response`: the field can lose focus between frames, and a
-  recorder that depends on it silently never fires. `hotkey_text` preserves every
-  modifier, and the Windows key comes from `key_held` because CPUI omits it from `Mods`.
-  Multi-modifier combinations such as `Ctrl+Alt+W` are valid and must reach
-  `RegisterHotKey` unchanged.
-- Key settings content by `SettingsPage`; widgets on different pages must not reuse
-  each other's cursor or focus IDs. A disappearing hotkey field must explicitly release
-  recording/focus suspension because it cannot report lost focus after it is removed.
-- Large fonts need vertical field layouts, scrolling tabs and tooltip-labelled compact
-  actions. Popup chrome metrics must match its explicit native card padding. Editor
-  height budgets include an input row, footer and at least one row of error feedback.
+- Hotkey recording reads the **hardware** key state (`win::key_held` /
+  `win::held_modifiers`), not CPUI's per-frame `input().shortcuts`: that list never
+  reached this window reliably, so a recorder built on it silently never fired.
+  `poll_hotkey_keys` primes itself on the first frame (the click that opened the
+  window is still down), then reports a key that just went down while Ctrl, Alt or
+  Win is held, or any function key. Plain and Shift-only letters stay typing, and
+  Ctrl/⌘ + `A/C/V/X/Z` stay field commands (`is_edit_combo`, `hotkey_key_counts`).
+  Probe only while the settings window is active, so keys typed in a popup on top of
+  it cannot become the hotkey. Multi-modifier combinations such as `Ctrl+Alt+W`
+  must reach `RegisterHotKey` unchanged.
 
 ## Tool windows
 

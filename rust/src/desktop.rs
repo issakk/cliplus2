@@ -472,6 +472,10 @@ pub struct Desktop {
     /// Installed families for the settings font picker, filled once.
     font_families: Option<Vec<String>>,
     fonts_loading: bool,
+    /// Keys found down by the recorder's hardware poll, and whether that poll has
+    /// been primed. CPUI's per-frame key list did not reach this window reliably.
+    hotkey_probe: HashSet<u32>,
+    hotkey_probe_ready: bool,
 }
 
 impl Desktop {
@@ -579,6 +583,8 @@ impl Desktop {
             cleanup_seen: false,
             font_families: None,
             fonts_loading: false,
+            hotkey_probe: HashSet::new(),
+            hotkey_probe_ready: false,
         }
     }
 
@@ -759,6 +765,36 @@ impl Desktop {
         });
     }
 
+    /// Reads the hardware keyboard for a combination, the same state the tray
+    /// hotkey is registered from. CPUI's per-frame key list never reached this
+    /// window reliably, and a recorder that silently never fires is worse than
+    /// polling four dozen keys once a frame.
+    fn poll_hotkey_keys(&mut self) -> Option<String> {
+        let mut down = HashSet::new();
+        for vk in hotkey_probe_keys() {
+            if win::key_held(vk as i32) {
+                down.insert(vk);
+            }
+        }
+        let previous = std::mem::replace(&mut self.hotkey_probe, down);
+        if !self.hotkey_probe_ready {
+            self.hotkey_probe_ready = true;
+            return None;
+        }
+
+        let modifiers = win::held_modifiers();
+        let fresh: Vec<u32> = self.hotkey_probe.difference(&previous).copied().collect();
+        for vk in fresh {
+            if !hotkey_key_counts(modifiers, vk) {
+                continue;
+            }
+            if let Some(hotkey) = settings::Hotkey::new(modifiers, vk) {
+                return Some(hotkey.text());
+            }
+        }
+        None
+    }
+
     fn open_settings(&mut self, app: &mut AppControl<'_>) {
         if !app.windows().contains(&settings_window()) {
             self.fill_settings();
@@ -798,6 +834,10 @@ impl Desktop {
             error: None,
         };
         self.settings_page = SettingsPage::General;
+        // The click that opens the window is still down: let the recorder learn
+        // which keys are already held before it starts reporting new ones.
+        self.hotkey_probe_ready = false;
+        self.hotkey_probe.clear();
         self.settings_focus = false;
         self.recording = false;
     }
@@ -1724,65 +1764,43 @@ pub(super) fn human_bytes(bytes: u64) -> String {
     }
 }
 
-pub(super) fn hotkey_text(shortcut: cpui::Shortcut) -> Option<String> {
-    // CPUI intentionally omits the Windows key on this platform.
-    let windows_key = win::key_held(win::VK_LWIN) || win::key_held(win::VK_RWIN);
-    shortcut_hotkey_text(shortcut, windows_key)
-}
-
-fn shortcut_hotkey_text(shortcut: cpui::Shortcut, windows_key: bool) -> Option<String> {
-    let mut modifiers = 0;
-    if shortcut.mods.ctrl {
-        modifiers |= win::MOD_CONTROL;
-    }
-    if shortcut.mods.alt {
-        modifiers |= win::MOD_ALT;
-    }
-    if shortcut.mods.shift {
-        modifiers |= win::MOD_SHIFT;
-    }
-    if shortcut.mods.cmd || windows_key {
-        modifiers |= win::MOD_WIN;
-    }
-
-    let vk = match shortcut.key {
-        cpui::KeyCode::Char(c) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u32,
-        cpui::KeyCode::Named(cpui::Key::F1) => 0x70,
-        cpui::KeyCode::Named(cpui::Key::F2) => 0x71,
-        cpui::KeyCode::Named(cpui::Key::F3) => 0x72,
-        cpui::KeyCode::Named(cpui::Key::F4) => 0x73,
-        cpui::KeyCode::Named(cpui::Key::F5) => 0x74,
-        cpui::KeyCode::Named(cpui::Key::F6) => 0x75,
-        cpui::KeyCode::Named(cpui::Key::F7) => 0x76,
-        cpui::KeyCode::Named(cpui::Key::F8) => 0x77,
-        cpui::KeyCode::Named(cpui::Key::F9) => 0x78,
-        cpui::KeyCode::Named(cpui::Key::F10) => 0x79,
-        cpui::KeyCode::Named(cpui::Key::F11) => 0x7A,
-        cpui::KeyCode::Named(cpui::Key::F12) => 0x7B,
-        _ => return None,
-    };
-
-    settings::Hotkey::new(modifiers, vk).map(|hotkey| hotkey.text())
+/// The keys a hotkey may name: A–Z, 0–9 and F1–F24, the range `key_name` accepts.
+fn hotkey_probe_keys() -> impl Iterator<Item = u32> {
+    (u32::from(b'A')..=u32::from(b'Z'))
+        .chain(u32::from(b'0')..=u32::from(b'9'))
+        .chain(0x70..=0x87)
 }
 
 /// Ctrl/⌘ plus a text-editing letter has to stay a field command: recording it
 /// would replace the hotkey while the user is trying to edit the field.
-fn is_edit_shortcut(shortcut: cpui::Shortcut) -> bool {
-    !shortcut.mods.alt
-        && (shortcut.mods.ctrl || shortcut.mods.cmd)
-        && matches!(
-            shortcut.key,
-            cpui::KeyCode::Char('a' | 'c' | 'v' | 'x' | 'z')
-        )
+fn is_edit_combo(modifiers: u32, vk: u32) -> bool {
+    modifiers & win::MOD_ALT == 0
+        && modifiers & (win::MOD_CONTROL | win::MOD_WIN) != 0
+        && matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x5A) // A C V X Z
 }
 
-/// Whether a key pressed in the settings window should go into the hotkey field.
-/// Ctrl or Alt types nothing, so such a combination would otherwise do nothing;
-/// Shift alone types a capital letter and must keep doing that.
-fn records_typed_hotkey(shortcut: cpui::Shortcut) -> bool {
-    (shortcut.mods.ctrl || shortcut.mods.alt) && !is_edit_shortcut(shortcut)
+/// Whether a key that just went down should be taken as the hotkey's key.
+/// Ctrl/Alt/Win type nothing, so those combinations would otherwise do nothing;
+/// Shift alone types a capital letter and must keep doing that. Function keys
+/// type nothing at all and are always taken, as `Hotkey::new` allows.
+fn hotkey_key_counts(modifiers: u32, vk: u32) -> bool {
+    if is_edit_combo(modifiers, vk) {
+        return false;
+    }
+    let function_key = (0x70..=0x87).contains(&vk);
+    function_key || modifiers & (win::MOD_CONTROL | win::MOD_ALT | win::MOD_WIN) != 0
 }
 
+/// Whether an installed family matches a saved name. Font menus and the font
+/// files disagree on case often enough that an exact match would report a font
+/// the user can plainly see as missing.
+fn family_available(saved: &str, installed: &[String]) -> bool {
+    let wanted = saved.trim().to_lowercase();
+    !wanted.is_empty()
+        && installed
+            .iter()
+            .any(|name| name.trim().to_lowercase() == wanted)
+}
 /// True for Ctrl/Cmd plus `key`, read from the raw shortcut list rather than
 /// `shortcut_pressed`: a focused text input would otherwise claim Ctrl+A and
 /// Ctrl+C before the list sees them.
@@ -1798,14 +1816,9 @@ pub(super) fn command_key(ui: &Ui<'_>, key: char) -> bool {
 mod tests {
     use super::*;
 
+    /// Ctrl+Alt+W must survive the parse → register round trip unchanged.
     #[test]
-    fn recorder_preserves_multiple_modifiers_and_the_requested_w_key() {
-        // What CPUI reports when Ctrl+Alt+W is pressed in the field.
-        let ctrl_alt_w = cpui::Shortcut::parse("ctrl-alt-w").unwrap();
-        assert_eq!(
-            shortcut_hotkey_text(ctrl_alt_w, false).as_deref(),
-            Some("Ctrl+Alt+W")
-        );
+    fn three_key_combinations_reach_register_hot_key_intact() {
         let registered = settings::parse_hotkey("Ctrl+Alt+W").unwrap();
         assert_eq!(
             registered.modifiers,
@@ -1813,51 +1826,52 @@ mod tests {
             "both modifiers must reach RegisterHotKey"
         );
         assert_eq!(registered.vk, u32::from(b'W'));
+        assert_eq!(registered.text(), "Ctrl+Alt+W");
 
-        // More modifiers keep working, and the Windows key is read from the
-        // physical keyboard because CPUI omits it from `Mods`.
-        let shift = cpui::Shortcut::parse("ctrl-alt-shift-w").unwrap();
-        assert_eq!(
-            shortcut_hotkey_text(shift, false).as_deref(),
-            Some("Ctrl+Alt+Shift+W")
+        let more = settings::parse_hotkey("Ctrl+Alt+Shift+W").unwrap();
+        assert_eq!(more.text(), "Ctrl+Alt+Shift+W");
+    }
+
+    /// The recorder reads the hardware key state, so these decide exactly which
+    /// presses may replace the hotkey text.
+    #[test]
+    fn hardware_keys_become_hotkeys_only_when_they_cannot_be_typing() {
+        let (ctrl_alt, ctrl, shift) = (
+            win::MOD_CONTROL | win::MOD_ALT,
+            win::MOD_CONTROL,
+            win::MOD_SHIFT,
         );
-        let win_alt = cpui::Shortcut::parse("alt-v").unwrap();
-        assert_eq!(
-            shortcut_hotkey_text(win_alt, true).as_deref(),
-            Some("Win+Alt+V")
-        );
+        let w = u32::from(b'W');
+        let a = u32::from(b'A');
+        let f5 = 0x74;
 
-        // A bare key is still refused, so the recorder cannot swallow it system-wide.
-        assert!(shortcut_hotkey_text(cpui::Shortcut::parse("w").unwrap(), false).is_none());
+        // The combination the user asked for, and other typing-free presses.
+        assert!(hotkey_key_counts(ctrl_alt, w));
+        assert!(hotkey_key_counts(ctrl, w));
+        assert!(hotkey_key_counts(win::MOD_WIN, w));
+        assert!(hotkey_key_counts(win::MOD_ALT, w));
 
-        // Field editing stays editing, even though it reaches the same list.
-        // Ctrl+A selects all with or without Shift, so both are commands.
-        assert!(is_edit_shortcut(cpui::Shortcut::parse("ctrl-a").unwrap()));
-        assert!(is_edit_shortcut(
-            cpui::Shortcut::parse("ctrl-shift-a").unwrap()
-        ));
-        assert!(is_edit_shortcut(cpui::Shortcut::parse("ctrl-v").unwrap()));
-        assert!(!is_edit_shortcut(
-            cpui::Shortcut::parse("ctrl-alt-w").unwrap()
-        ));
-        assert!(!is_edit_shortcut(
-            cpui::Shortcut::parse("ctrl-shift-w").unwrap()
-        ));
+        // Plain and Shift-only letters type text, so they must stay text.
+        assert!(!hotkey_key_counts(0, w));
+        assert!(!hotkey_key_counts(shift, w));
 
-        // Which presses fill the field: Ctrl/Alt do; Shift alone must keep
-        // typing a capital letter instead of replacing the hotkey.
-        assert!(records_typed_hotkey(
-            cpui::Shortcut::parse("ctrl-alt-w").unwrap()
-        ));
-        assert!(records_typed_hotkey(
-            cpui::Shortcut::parse("ctrl-w").unwrap()
-        ));
-        assert!(!records_typed_hotkey(
-            cpui::Shortcut::parse("shift-w").unwrap()
-        ));
-        assert!(!records_typed_hotkey(
-            cpui::Shortcut::parse("ctrl-a").unwrap()
-        ));
+        // Field editing commands stay commands.
+        assert!(!hotkey_key_counts(ctrl, a));
+        assert!(!hotkey_key_counts(win::MOD_WIN, u32::from(b'V')));
+        assert!(hotkey_key_counts(ctrl_alt, a));
+
+        // Function keys type nothing and are always allowed.
+        assert!(hotkey_key_counts(0, f5));
+        assert!(hotkey_key_counts(shift, f5));
+    }
+
+    #[test]
+    fn a_saved_family_is_matched_ignoring_case_and_padding() {
+        let installed = vec!["Cascadia Mono".to_string(), "微软雅黑".to_string()];
+        assert!(family_available("cascadia mono", &installed));
+        assert!(family_available("  微软雅黑 ", &installed));
+        assert!(!family_available("Cascadia Code", &installed));
+        assert!(!family_available("", &installed));
     }
 
     #[test]
