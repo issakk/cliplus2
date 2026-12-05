@@ -4,9 +4,15 @@ use std::sync::Arc;
 
 use cpui::{IconName, Ui};
 
-use super::{human_bytes, wake, BinScopeChip, Desktop, Event};
+use super::{human_bytes, wake, BinScopeChip, CleanupPage, Desktop, Event};
 use crate::log;
 use crate::store::{BinPreview, BinScope, DupeScan};
+
+const PAGE_OPTIONS: [(CleanupPage, &str); 3] = [
+    (CleanupPage::Overview, "存储概览"),
+    (CleanupPage::Bins, "大条目"),
+    (CleanupPage::Dupes, "重复文本"),
+];
 
 impl Desktop {
     pub(super) fn start_usage(&mut self) {
@@ -62,133 +68,62 @@ impl Desktop {
 
         let theme = ui.theme();
         let gap = theme.spacing * 1.5;
-        ui.column().fill().p(theme.spacing * 2.0).gap(gap).children(|ui| {
-            ui.row().gap(theme.spacing).children(|ui| {
-                ui.icon(IconName::HardDrive).size(theme.font_size_title);
-                ui.title("清理与存储");
-            });
-
-            ui.scroll().fill().gap(gap).children(|ui| {
-                ui.card().p(gap).children(|ui| {
-                    ui.row().w_fill().gap(theme.spacing).children(|ui| {
-                        ui.heading("磁盘占用与同步状态");
-                        ui.spacer();
-                        if ui
-                            .button("重新统计")
-                            .small()
-                            .outline()
-                            .icon(IconName::Refresh)
-                            .disabled(self.cleanup.usage_running || self.cleanup.in_flight)
-                            .clicked()
-                        {
-                            self.start_usage();
-                            ui.request_repaint();
-                        }
-                    });
-                    ui.scroll().w_fill().h(theme.control_height * 4.5).children(|ui| {
-                        if self.cleanup.usage_running {
-                            ui.row().gap(theme.spacing).children(|ui| {
+        let status_limit = (theme.control_height * 3.0).min(ui.window_size().1 * 0.25);
+        ui.column()
+            .fill()
+            .p(theme.spacing * 2.0)
+            .gap(gap)
+            .children(|ui| {
+                ui.scroll()
+                    .fill()
+                    .p(theme.spacing * 0.5)
+                    .gap(gap)
+                    .children(|ui| {
+                        ui.row().w_fill().gap(theme.spacing).children(|ui| {
+                            ui.icon(IconName::HardDrive).size(theme.font_size_title);
+                            ui.title("清理与存储");
+                            ui.spacer();
+                            if self.cleanup.in_flight || self.cleanup.usage_running {
                                 ui.spinner();
-                                ui.text("正在统计…").muted();
+                                ui.text("正在处理…").text_sm().muted();
+                            }
+                        });
+                        ui.scroll()
+                            .flex_row()
+                            .w_fill()
+                            .h(theme.control_height + theme.spacing)
+                            .p(theme.spacing * 0.5)
+                            .children(|ui| ui.tabs(&mut self.cleanup.page, &PAGE_OPTIONS));
+                        let page = self.cleanup.page;
+                        ui.card().p(gap).children(|ui| {
+                            ui.column().w_fill().gap(gap).children(|ui| {
+                                ui.key(page, |ui| match page {
+                                    CleanupPage::Overview => self.cleanup_overview_ui(ui),
+                                    CleanupPage::Bins => self.cleanup_bins_ui(ui),
+                                    CleanupPage::Dupes => self.cleanup_dupes_ui(ui),
+                                });
                             });
-                        } else if self.cleanup.usage.is_empty() {
-                            ui.text("正在统计…").muted();
-                        } else {
-                            for line in &self.cleanup.usage {
-                                ui.text(line).text_sm();
-                            }
-                        }
+                        });
                     });
-                });
 
-                ui.card().p(gap).children(|ui| {
-                    ui.row().gap(theme.spacing).children(|ui| {
-                        ui.icon(IconName::Image).text_color(theme.muted_foreground);
-                        ui.heading("清理 .bin 大条目");
+                if !self.cleanup.status.is_empty() {
+                    let warning = status_is_warning(&self.cleanup.status);
+                    ui.scroll().w_fill().max_h(status_limit).children(|ui| {
+                        ui.alert(&self.cleanup.status)
+                            .when(warning, |alert| alert.warning());
                     });
-                    let scope_options = [
-                        (BinScopeChip::Days, "按时间"),
-                        (BinScopeChip::Count, "按条数"),
-                    ];
-                    ui.tabs(&mut self.cleanup.bins_scope, &scope_options);
-                    ui.row().gap(theme.spacing).children(|ui| {
-                        let number_width = (theme.font_size * 7.0 + theme.spacing * 4.0).max(120.0);
-                        match self.cleanup.bins_scope {
-                            BinScopeChip::Days => {
-                                ui.number_input(&mut self.cleanup.bins_days, 0..=36500)
-                                    .w(number_width);
-                                ui.text("天以前的（0 = 全部）");
-                            }
-                            BinScopeChip::Count => {
-                                ui.number_input(&mut self.cleanup.bins_keep, 0..=1_000_000)
-                                    .w(number_width);
-                                ui.text("个，其余清理（0 = 全部）");
-                            }
-                        }
-                    });
-                    ui.text(
-                        "只删带 .bin 的条目——图片和超长文本，整条删除，短文本和文件列表不受影响。固定的条目永远保留；别机当月的条目删不了，会跳过。",
-                    )
-                    .text_sm()
-                    .muted();
-                    ui.row().gap(theme.spacing).children(|ui| {
-                        if ui
-                            .button("清理 .bin…")
-                            .outline()
-                            .icon(IconName::Trash)
-                            .disabled(self.cleanup.in_flight)
-                            .clicked()
-                        {
-                            self.start_bins();
-                            ui.request_repaint();
-                        }
-                        if self.cleanup.bins_loading {
-                            ui.spinner();
-                            ui.text("正在扫描…").text_sm().muted();
-                        }
-                    });
-                });
-
-                ui.card().p(gap).children(|ui| {
-                    ui.row().gap(theme.spacing).children(|ui| {
-                        ui.icon(IconName::Copy).text_color(theme.muted_foreground);
-                        ui.heading("清理重复文本");
-                    });
-                    ui.text(
-                        "同一段文本存了多份时（两台机器都复制过最常见），每组保留最新一份，固定的副本也保留，其余删除。",
-                    )
-                    .text_sm()
-                    .muted();
-                    ui.row().gap(theme.spacing).children(|ui| {
-                        if ui
-                            .button("去重…")
-                            .outline()
-                            .icon(IconName::Copy)
-                            .disabled(self.cleanup.in_flight)
-                            .clicked()
-                        {
-                            self.start_dupes();
-                            ui.request_repaint();
-                        }
-                        if self.cleanup.dupes_loading {
-                            ui.spinner();
-                            ui.text("正在扫描…").text_sm().muted();
-                        }
-                    });
-                });
-            });
-
-            if !self.cleanup.status.is_empty() {
-                ui.scroll().w_fill().max_h(theme.control_height * 3.0).children(|ui| {
-                    ui.alert(&self.cleanup.status);
-                });
-            }
-            ui.row().w_fill().justify_end().children(|ui| {
-                if ui.button("关闭").outline().clicked() {
-                    ui.close_window();
                 }
+                ui.row().w_fill().gap(theme.spacing).children(|ui| {
+                    ui.text("删除不可恢复；固定条目永远保留。")
+                        .text_sm()
+                        .muted()
+                        .truncate();
+                    ui.spacer();
+                    if ui.button("关闭").outline().clicked() {
+                        ui.close_window();
+                    }
+                });
             });
-        });
 
         self.bins_dialog(ui);
         self.dupes_dialog(ui);
@@ -201,6 +136,140 @@ impl Desktop {
         {
             ui.close_window();
         }
+    }
+
+    /// Where the space went, and every warning the scan printed. The headline
+    /// figure is the same total the report's last line spells out.
+    fn cleanup_overview_ui(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let gap = theme.spacing * 1.5;
+        ui.row().w_fill().gap(theme.spacing).children(|ui| {
+            ui.column()
+                .w_fill()
+                .gap(theme.spacing * 0.25)
+                .children(|ui| {
+                    ui.text("历史总占用").text_sm().muted();
+                    ui.title(
+                        self.cleanup
+                            .usage_total
+                            .map(human_bytes)
+                            .unwrap_or_else(|| "—".to_string()),
+                    );
+                });
+            ui.spacer();
+            if ui
+                .button("重新统计")
+                .small()
+                .outline()
+                .icon(IconName::Refresh)
+                .disabled(self.cleanup.usage_running || self.cleanup.in_flight)
+                .clicked()
+            {
+                self.start_usage();
+                ui.request_repaint();
+            }
+        });
+        ui.separator();
+        if self.cleanup.usage.is_empty() {
+            ui.row().gap(theme.spacing).children(|ui| {
+                ui.spinner();
+                ui.text("正在统计…").muted();
+            });
+            return;
+        }
+        ui.scroll()
+            .w_fill()
+            .h(theme.control_height * 6.5)
+            .children(|ui| {
+                ui.column().w_fill().gap(gap * 0.5).children(|ui| {
+                    for line in &self.cleanup.usage {
+                        if line.starts_with('⚠') {
+                            ui.alert(line).warning();
+                        } else if line.starts_with('·') {
+                            ui.text(line).text_sm().muted();
+                        } else {
+                            ui.text(line).text_sm();
+                        }
+                    }
+                });
+            });
+    }
+
+    fn cleanup_bins_ui(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let number_width = (theme.font_size * 7.0 + theme.spacing * 4.0).max(120.0);
+        ui.heading("清理 .bin 大条目");
+        ui.text(
+            "只删带 .bin 的条目——图片和超长文本，整条删除，短文本和文件列表不受影响。固定的条目永远保留；别机当月的条目删不了，会跳过。",
+        )
+        .text_sm()
+        .muted();
+        let scope_options = [
+            (BinScopeChip::Days, "按时间"),
+            (BinScopeChip::Count, "按条数"),
+        ];
+        ui.row()
+            .w_fill()
+            .children(|ui| ui.tabs(&mut self.cleanup.bins_scope, &scope_options));
+        let stacked = ui.available_width() < number_width + theme.font_size * 14.0;
+        let scope = self.cleanup.bins_scope;
+        let (value, range) = match scope {
+            BinScopeChip::Days => (&mut self.cleanup.bins_days, 0..=36500),
+            BinScopeChip::Count => (&mut self.cleanup.bins_keep, 0..=1_000_000),
+        };
+        ui.row()
+            .w_fill()
+            .gap(theme.spacing)
+            .when(stacked, |row| row.flex_col().items_stretch())
+            .children(|ui| {
+                ui.number_input(value, range).w(number_width);
+                ui.text(match scope {
+                    BinScopeChip::Days => "天以前（0 = 全部）",
+                    BinScopeChip::Count => "条，其余清理（0 = 全部）",
+                });
+            });
+        ui.row().gap(theme.spacing).children(|ui| {
+            if ui
+                .button("清理 .bin…")
+                .outline()
+                .icon(IconName::Trash)
+                .disabled(self.cleanup.in_flight)
+                .clicked()
+            {
+                self.start_bins();
+                ui.request_repaint();
+            }
+            if self.cleanup.bins_loading {
+                ui.spinner();
+                ui.text("正在扫描…").text_sm().muted();
+            }
+        });
+    }
+
+    fn cleanup_dupes_ui(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.heading("清理重复文本");
+        ui.text(
+            "同一段文本存了多份时（两台机器都复制过最常见），每组保留最新一份，固定的副本也保留，其余删除。",
+        )
+        .text_sm()
+        .muted();
+        ui.row().gap(theme.spacing).children(|ui| {
+            if ui
+                .button("去重…")
+                .outline()
+                .icon(IconName::Copy)
+                .disabled(self.cleanup.in_flight)
+                .clicked()
+            {
+                self.start_dupes();
+                ui.request_repaint();
+            }
+            if self.cleanup.dupes_loading {
+                ui.spinner();
+                ui.text("正在扫描…").text_sm().muted();
+            }
+        });
     }
 
     fn start_bins(&mut self) {
@@ -405,11 +474,34 @@ impl Desktop {
     }
 }
 
+/// Warnings the scan printed start with the marker; anything else is a plain
+/// result, so the status line only turns amber when it has to.
+fn status_is_warning(status: &str) -> bool {
+    status.starts_with('⚠') || status.contains("失败") || status.starts_with("上一次清理还在进行")
+}
+
 fn scope_line(scope: BinScope) -> String {
     match scope {
         BinScope::OlderThanDays(0) => "全部".to_string(),
         BinScope::OlderThanDays(days) => format!("{days} 天以前"),
         BinScope::KeepNewest(0) => "全部".to_string(),
         BinScope::KeepNewest(count) => format!("只保留最新 {count} 条"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_problems_turn_the_status_line_amber() {
+        assert!(status_is_warning("⚠ 有 3 个 .bin 没找到"));
+        assert!(status_is_warning("上一次清理还在进行，等它结束再试。"));
+        assert!(status_is_warning("写入 settings.json 失败"));
+
+        assert!(!status_is_warning("没有可清理的 .bin 大条目。"));
+        assert!(!status_is_warning("没有发现重复文本。"));
+        assert!(!status_is_warning("已取消，没有改动。"));
+        assert!(!status_is_warning("已删除 6 条重复文本。"));
     }
 }

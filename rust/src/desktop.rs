@@ -98,16 +98,25 @@ pub(super) fn edit_window() -> Window {
 
 /// One native font set for the app. The preview has a normal baseline so
 /// entered weights stay absolute even when the UI itself starts heavier.
-fn font_options(title: impl Into<String>, size: u32, weight: u32) -> (Options, FontKind) {
+fn font_options(
+    title: impl Into<String>,
+    family: Option<&str>,
+    size: u32,
+    weight: u32,
+) -> (Options, FontKind) {
     let size = size.clamp(settings::MIN_UI_FONT_SIZE, settings::MAX_UI_FONT_SIZE);
     let weight = weight.clamp(settings::MIN_UI_FONT_WEIGHT, settings::MAX_UI_FONT_WEIGHT);
     let mut fonts = FontSet::default();
-    // Keep the existing Chinese family and the no-YaHei fallback.
-    fonts.ui = vec![
-        FontSpec::Name("Microsoft YaHei UI".to_string()),
-        FontSpec::Name("Microsoft YaHei".to_string()),
-        FontSpec::Generic(GenericFamily::SystemUi),
-    ];
+    // The chosen family first, then the old default chain, so a missing font or a
+    // character the chosen family lacks still has the Chinese faces to fall back on.
+    let mut ui = Vec::with_capacity(4);
+    if let Some(name) = family.map(str::trim).filter(|name| !name.is_empty()) {
+        ui.push(FontSpec::Name(name.to_string()));
+    }
+    ui.push(FontSpec::Name("Microsoft YaHei UI".to_string()));
+    ui.push(FontSpec::Name("Microsoft YaHei".to_string()));
+    ui.push(FontSpec::Generic(GenericFamily::SystemUi));
+    fonts.ui = ui;
     fonts.weights = FontWeights::uniform(FontWeight(weight as u16));
     fonts.cjk_language = Some("zh-cn".to_string());
     let preview_stack = FontStack::proportional(fonts.ui.clone()).weight(FontWeight::NORMAL);
@@ -122,13 +131,24 @@ fn font_options(title: impl Into<String>, size: u32, weight: u32) -> (Options, F
 
 fn base_options(title: impl Into<String>) -> Options {
     let current = crate::current_settings().unwrap_or_default();
-    font_options(title, current.ui_font_size, current.ui_font_weight).0
+    font_options(
+        title,
+        current.ui_font_family.as_deref(),
+        current.ui_font_size,
+        current.ui_font_weight,
+    )
+    .0
 }
 
 /// Fonts are shared by every renderer, and loaded by CPUI at startup.
 pub fn app_options() -> (Options, FontKind) {
     let current = crate::current_settings().unwrap_or_default();
-    font_options("ClipPlus", current.ui_font_size, current.ui_font_weight)
+    font_options(
+        "ClipPlus",
+        current.ui_font_family.as_deref(),
+        current.ui_font_size,
+        current.ui_font_weight,
+    )
 }
 
 // --------------------------------------------------------------------- events
@@ -142,6 +162,9 @@ pub enum Event {
     Dupes(Box<DupeScan>),
     BinsDone(String),
     DupesDone(String),
+    /// The installed font families, read off the UI thread because the first
+    /// scan of the font files can take a moment.
+    Fonts(Vec<String>),
     /// The hotkey's keys are finally up; the number is the popup epoch that
     /// asked, so a stale wait cannot close a later summon.
     KeyReleased(usize),
@@ -274,6 +297,7 @@ pub(super) struct SettingsDraft {
     rescan: u32,
     font_size: u32,
     font_weight: u32,
+    font_family: String,
     capture_text: bool,
     capture_images: bool,
     capture_files: bool,
@@ -289,6 +313,14 @@ pub(super) enum SettingsPage {
     Fonts,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(super) enum CleanupPage {
+    #[default]
+    Overview,
+    Bins,
+    Dupes,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum BinScopeChip {
     #[default]
@@ -298,8 +330,11 @@ pub(super) enum BinScopeChip {
 
 #[derive(Default)]
 pub(super) struct CleanupState {
+    page: CleanupPage,
     usage: Vec<String>,
     usage_running: bool,
+    /// Total bytes of the last report, for the overview's headline figure.
+    usage_total: Option<u64>,
     bins_scope: BinScopeChip,
     bins_days: u32,
     bins_keep: u32,
@@ -417,6 +452,9 @@ pub struct Desktop {
 
     cleanup: CleanupState,
     cleanup_seen: bool,
+    /// Installed families for the settings font picker, filled once.
+    font_families: Option<Vec<String>>,
+    fonts_loading: bool,
 }
 
 impl Desktop {
@@ -522,6 +560,8 @@ impl Desktop {
             popup_dialog_open: false,
             cleanup: CleanupState::defaults(),
             cleanup_seen: false,
+            font_families: None,
+            fonts_loading: false,
         }
     }
 
@@ -683,6 +723,25 @@ impl Desktop {
         crate::remember_popup_layout(position, size);
     }
 
+    /// Reads the installed families once, on a worker: the first call scans
+    /// font files, which is too slow to do inside a frame.
+    fn start_font_list(&mut self) {
+        if self.fonts_loading || self.font_families.is_some() {
+            return;
+        }
+        self.fonts_loading = true;
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+        std::thread::spawn(move || {
+            let names = cpui_render::installed_fonts()
+                .iter()
+                .map(|family| family.name.clone())
+                .collect();
+            let _ = tx.send(Event::Fonts(names));
+            wake(&waker);
+        });
+    }
+
     fn open_settings(&mut self, app: &mut AppControl<'_>) {
         if !app.windows().contains(&settings_window()) {
             self.fill_settings();
@@ -714,6 +773,7 @@ impl Desktop {
             rescan: current.rescan_seconds as u32,
             font_size: current.ui_font_size,
             font_weight: current.ui_font_weight,
+            font_family: current.ui_font_family.clone().unwrap_or_default(),
             capture_text: current.capture_text,
             capture_images: current.capture_images,
             capture_files: current.capture_files,
@@ -981,7 +1041,12 @@ impl Desktop {
                 // button in the same frame that asks for the window, so it can
                 // finish before CPUI has created it.
                 self.cleanup.usage_running = false;
+                self.cleanup.usage_total = Some(scan.db_bytes + scan.blob_bytes);
                 self.cleanup.usage = usage_lines(&scan);
+            }
+            Event::Fonts(names) => {
+                self.fonts_loading = false;
+                self.font_families = Some(names);
             }
             Event::Bins(preview) => {
                 self.cleanup.bins_loading = false;
@@ -1635,6 +1700,12 @@ pub(super) fn human_bytes(bytes: u64) -> String {
 }
 
 pub(super) fn hotkey_text(shortcut: cpui::Shortcut) -> Option<String> {
+    // CPUI intentionally omits the Windows key on this platform.
+    let windows_key = win::key_held(win::VK_LWIN) || win::key_held(win::VK_RWIN);
+    shortcut_hotkey_text(shortcut, windows_key)
+}
+
+fn shortcut_hotkey_text(shortcut: cpui::Shortcut, windows_key: bool) -> Option<String> {
     let mut modifiers = 0;
     if shortcut.mods.ctrl {
         modifiers |= win::MOD_CONTROL;
@@ -1645,8 +1716,7 @@ pub(super) fn hotkey_text(shortcut: cpui::Shortcut) -> Option<String> {
     if shortcut.mods.shift {
         modifiers |= win::MOD_SHIFT;
     }
-    // winit drops the Windows key from `Mods`; read it from the keyboard instead.
-    if shortcut.mods.cmd || win::key_held(win::VK_LWIN) || win::key_held(win::VK_RWIN) {
+    if shortcut.mods.cmd || windows_key {
         modifiers |= win::MOD_WIN;
     }
 
@@ -1670,6 +1740,17 @@ pub(super) fn hotkey_text(shortcut: cpui::Shortcut) -> Option<String> {
     settings::Hotkey::new(modifiers, vk).map(|hotkey| hotkey.text())
 }
 
+/// Ctrl/⌘ plus a text-editing letter has to stay a field command: recording it
+/// would replace the hotkey while the user is trying to edit the field.
+fn is_edit_shortcut(shortcut: cpui::Shortcut) -> bool {
+    !shortcut.mods.alt
+        && (shortcut.mods.ctrl || shortcut.mods.cmd)
+        && matches!(
+            shortcut.key,
+            cpui::KeyCode::Char('a' | 'c' | 'v' | 'x' | 'z')
+        )
+}
+
 /// True for Ctrl/Cmd plus `key`, read from the raw shortcut list rather than
 /// `shortcut_pressed`: a focused text input would otherwise claim Ctrl+A and
 /// Ctrl+C before the list sees them.
@@ -1686,12 +1767,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorder_preserves_multiple_modifiers_and_the_requested_w_key() {
+        // What CPUI reports when Ctrl+Alt+W is pressed in the field.
+        let ctrl_alt_w = cpui::Shortcut::parse("ctrl-alt-w").unwrap();
+        assert_eq!(
+            shortcut_hotkey_text(ctrl_alt_w, false).as_deref(),
+            Some("Ctrl+Alt+W")
+        );
+        let registered = settings::parse_hotkey("Ctrl+Alt+W").unwrap();
+        assert_eq!(
+            registered.modifiers,
+            win::MOD_CONTROL | win::MOD_ALT,
+            "both modifiers must reach RegisterHotKey"
+        );
+        assert_eq!(registered.vk, u32::from(b'W'));
+
+        // More modifiers keep working, and the Windows key is read from the
+        // physical keyboard because CPUI omits it from `Mods`.
+        let shift = cpui::Shortcut::parse("ctrl-alt-shift-w").unwrap();
+        assert_eq!(
+            shortcut_hotkey_text(shift, false).as_deref(),
+            Some("Ctrl+Alt+Shift+W")
+        );
+        let win_alt = cpui::Shortcut::parse("alt-v").unwrap();
+        assert_eq!(
+            shortcut_hotkey_text(win_alt, true).as_deref(),
+            Some("Win+Alt+V")
+        );
+
+        // A bare key is still refused, so the recorder cannot swallow it system-wide.
+        assert!(shortcut_hotkey_text(cpui::Shortcut::parse("w").unwrap(), false).is_none());
+
+        // Field editing stays editing, even though it reaches the same list.
+        assert!(is_edit_shortcut(cpui::Shortcut::parse("ctrl-a").unwrap()));
+        assert!(is_edit_shortcut(cpui::Shortcut::parse("ctrl-v").unwrap()));
+        assert!(!is_edit_shortcut(
+            cpui::Shortcut::parse("ctrl-alt-w").unwrap()
+        ));
+        assert!(!is_edit_shortcut(
+            cpui::Shortcut::parse("ctrl-shift-a").unwrap()
+        ));
+    }
+
+    #[test]
     fn configured_fonts_keep_preview_weights_independent() {
-        let (options, preview) = font_options("ClipPlus", 22, 650);
+        let (options, preview) = font_options("ClipPlus", Some("Cascadia Mono"), 22, 650);
         assert_eq!(options.themes.0.font_size, 22.0);
         assert_eq!(options.themes.1.font_size, 22.0);
         assert_eq!(options.fonts.weights.ui, FontWeight(650));
         assert_eq!(options.fonts.weights.mono, FontWeight(650));
+        assert_eq!(
+            options.fonts.ui.first(),
+            Some(&FontSpec::Name("Cascadia Mono".to_string()))
+        );
         let FontKind::Custom(index) = preview else {
             panic!("preview must have its own font stack");
         };
@@ -1700,15 +1828,32 @@ mod tests {
         assert_eq!(stack.fonts, options.fonts.ui);
     }
 
+    /// A blank family is "system default": the old chain, unchanged, and no
+    /// empty family name put in front of it.
+    #[test]
+    fn without_a_family_the_default_chain_is_kept() {
+        for family in [None, Some(""), Some("   ")] {
+            let (options, _) = font_options("ClipPlus", family, 15, 400);
+            assert_eq!(
+                options.fonts.ui,
+                vec![
+                    FontSpec::Name("Microsoft YaHei UI".to_string()),
+                    FontSpec::Name("Microsoft YaHei".to_string()),
+                    FontSpec::Generic(GenericFamily::SystemUi),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn font_options_bound_untrusted_values_before_native_conversion() {
-        let (small, _) = font_options("ClipPlus", 0, 0);
+        let (small, _) = font_options("ClipPlus", None, 0, 0);
         assert_eq!(small.themes.0.font_size, settings::MIN_UI_FONT_SIZE as f32);
         assert_eq!(
             small.fonts.weights.ui,
             FontWeight(settings::MIN_UI_FONT_WEIGHT as u16)
         );
-        let (large, _) = font_options("ClipPlus", u32::MAX, u32::MAX);
+        let (large, _) = font_options("ClipPlus", None, u32::MAX, u32::MAX);
         assert_eq!(large.themes.0.font_size, settings::MAX_UI_FONT_SIZE as f32);
         assert_eq!(
             large.fonts.weights.ui,

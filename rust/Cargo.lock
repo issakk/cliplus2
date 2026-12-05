@@ -499,6 +499,7 @@ name = "clipplus"
 version = "0.2.0"
 dependencies = [
  "cpui",
+ "cpui-render",
  "notify",
  "png",
  "rusqlite",

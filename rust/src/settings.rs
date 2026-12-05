@@ -91,6 +91,11 @@ pub struct Settings {
     #[serde(rename = "UiFontWeight")]
     pub ui_font_weight: u32,
 
+    /// A family name from the system font list. `None` keeps the default Chinese
+    /// chain, which is also what a machine without the chosen font falls back to.
+    #[serde(rename = "UiFontFamily")]
+    pub ui_font_family: Option<String>,
+
     /// Where the popup was last left, in the physical pixels Windows reports.
     /// `None` until it is dragged somewhere: the first open centres on the
     /// monitor the cursor is on. Written by the popup, not by the settings
@@ -154,6 +159,7 @@ impl Default for Settings {
             rescan_seconds: 60,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             ui_font_weight: DEFAULT_UI_FONT_WEIGHT,
+            ui_font_family: None,
             popup_position: None,
             popup_size: None,
             capture_text: true,
@@ -219,6 +225,12 @@ impl Settings {
         self.ui_font_weight = self
             .ui_font_weight
             .clamp(MIN_UI_FONT_WEIGHT, MAX_UI_FONT_WEIGHT);
+        self.ui_font_family = self
+            .ui_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
     }
 
     /// This machine's private sub-tree. Only this process ever writes here.
@@ -412,6 +424,27 @@ mod tests {
         assert_eq!(settings.popup_size, Some((610, 440)));
         assert_eq!(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
         assert_eq!(settings.ui_font_weight, DEFAULT_UI_FONT_WEIGHT);
+        assert_eq!(settings.ui_font_family, None);
+    }
+
+    #[test]
+    fn font_family_is_optional_normalized_and_round_trips() {
+        let mut settings = Settings {
+            ui_font_family: Some("  Cascadia Mono ".to_string()),
+            ..Settings::default()
+        };
+        settings.normalize_font_preferences();
+        assert_eq!(settings.ui_font_family.as_deref(), Some("Cascadia Mono"));
+
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["UiFontFamily"].as_str(), Some("Cascadia Mono"));
+        let restored: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.ui_font_family.as_deref(), Some("Cascadia Mono"));
+
+        // A blank entry means "system default", not a font named "".
+        settings.ui_font_family = Some("   ".to_string());
+        settings.normalize_font_preferences();
+        assert_eq!(settings.ui_font_family, None);
     }
 
     #[test]
@@ -463,7 +496,7 @@ mod tests {
     /// bare-key rule is what stops a hotkey from eating a whole key.
     #[test]
     fn hotkey_text_round_trips() {
-        for spelling in ["Win+Alt+V", "Ctrl+Shift+F9", "F5", "Ctrl+0"] {
+        for spelling in ["Win+Alt+V", "Ctrl+Alt+W", "Ctrl+Shift+F9", "F5", "Ctrl+0"] {
             let parsed = parse_hotkey(spelling).unwrap_or_else(|| panic!("{spelling}"));
             assert_eq!(parsed.text(), spelling);
             assert_eq!(
@@ -476,6 +509,11 @@ mod tests {
             parse_hotkey("ctrl+alt+v").map(Hotkey::text),
             Some("Ctrl+Alt+V".to_string())
         );
+
+        let requested = parse_hotkey(" ctrl + alt + w ").unwrap();
+        assert_eq!(requested.text(), "Ctrl+Alt+W");
+        assert_eq!(requested.modifiers, win::MOD_CONTROL | win::MOD_ALT);
+        assert_eq!(requested.vk, u32::from(b'W'));
 
         // A bare letter, digit or punctuation key would be registered against
         // the whole system, so those are rejected rather than accepted.

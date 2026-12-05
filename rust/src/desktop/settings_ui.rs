@@ -137,11 +137,12 @@ impl Desktop {
                         .clicked()
                     {
                         self.cleanup_seen = true;
-                        let (x, y) = super::centered_on_cursor(680.0, 660.0);
+                        let (x, y) = super::centered_on_cursor(760.0, 600.0);
                         let options = base_options("ClipPlus 清理")
-                            .size(680, 660)
+                            .size(760, 600)
+                            .min_size(560, 440)
                             .position(x, y)
-                            .resizable(false);
+                            .resizable(true);
                         // Also raises it when it is already open behind this window.
                         log::info("cleanup window opening");
                         ui.open_window(cleanup_window(), options);
@@ -238,6 +239,21 @@ impl Desktop {
                                         crate::suspend_hotkey();
                                         self.settings_focus = true;
                                     }
+                                    // Typing a combination into the field records it
+                                    // too: Ctrl+Alt+W types nothing, so without this a
+                                    // user who skips 「录制」 sees no effect at all.
+                                    if active && response.focused() && !self.recording {
+                                        if let Some(typed) =
+                                            ui.input().shortcuts.last().and_then(|&shortcut| {
+                                                (!super::is_edit_shortcut(shortcut))
+                                                    .then(|| super::hotkey_text(shortcut))
+                                                    .flatten()
+                                            })
+                                        {
+                                            self.settings.hotkey = typed;
+                                            self.settings.error = None;
+                                        }
+                                    }
                                     if (!active || !response.focused()) && self.settings_focus {
                                         crate::apply_hotkey();
                                         self.settings_focus = false;
@@ -303,11 +319,44 @@ impl Desktop {
     fn settings_fonts_ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let number_width = (theme.font_size * 5.0 + theme.spacing * 4.0).max(110.0);
-        ui.heading("字号与字重");
+        self.start_font_list();
+        let mut families: Vec<(String, String)> = vec![(String::new(), "系统默认".to_string())];
+        for name in self.font_families.as_deref().unwrap_or_default().iter() {
+            if !name.is_empty() && name != &self.settings.font_family {
+                families.push((name.clone(), name.clone()));
+            }
+        }
+        // Keep a hand-edited name visible instead of reporting "no selection".
+        if !self.settings.font_family.trim().is_empty() {
+            let current = self.settings.font_family.trim().to_string();
+            families.insert(1, (current.clone(), current));
+        }
+        ui.heading("字体");
         ui.column()
             .w_fill()
             .gap(theme.spacing * 1.5)
             .children(|ui| {
+                ui.field("字体系列")
+                    .description("本机已安装的字体；「系统默认」为微软雅黑系列")
+                    .children(|ui| {
+                        if ui
+                            .combobox(&mut self.settings.font_family, &families)
+                            .placeholder("输入或选择字体")
+                            .changed()
+                        {
+                            ui.request_repaint();
+                        }
+                        if self.fonts_loading {
+                            ui.row().gap(theme.spacing * 0.5).children(|ui| {
+                                ui.spinner();
+                                ui.text("正在读取本机字体…").text_sm().muted();
+                            });
+                        } else if self.font_families.is_none() {
+                            ui.text("读不到字体列表，仍可用系统默认。")
+                                .text_sm()
+                                .muted();
+                        }
+                    });
                 ui.field("字号")
                     .description("10—32 逻辑像素；Windows 文字放大仍会叠加")
                     .children(|ui| {
@@ -395,6 +444,7 @@ impl Desktop {
                 {
                     self.settings.font_size = settings::DEFAULT_UI_FONT_SIZE;
                     self.settings.font_weight = settings::DEFAULT_UI_FONT_WEIGHT;
+                    self.settings.font_family.clear();
                     ui.request_repaint();
                 }
             });
@@ -407,7 +457,10 @@ impl Desktop {
             .font_weight
             .clamp(settings::MIN_UI_FONT_WEIGHT, settings::MAX_UI_FONT_WEIGHT);
         let preview_font = self.font_preview;
-        ui.text(format!("字号 {size} px · 字重 {weight}"))
+        let current = crate::current_settings()
+            .and_then(|settings| settings.ui_font_family)
+            .unwrap_or_else(|| "系统默认".to_string());
+        ui.text(format!("字号 {size} px · 字重 {weight} · 当前 {current}"))
             .text_sm()
             .muted();
         ui.with_theme(theme.with_font_size(size as f32), |ui| {
@@ -431,7 +484,7 @@ impl Desktop {
                         });
                 });
         });
-        ui.text("字号保存后立即生效；字重需从托盘退出并重新启动后生效。")
+        ui.text("字号保存后立即生效；字体与字重需从托盘退出并重新启动后生效，预览仍显示当前字体。")
             .text_sm()
             .muted();
     }
@@ -487,6 +540,14 @@ impl Desktop {
         updated.rescan_seconds = self.settings.rescan as u64;
         updated.ui_font_size = self.settings.font_size;
         updated.ui_font_weight = self.settings.font_weight;
+        updated.ui_font_family = {
+            let value = self.settings.font_family.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
         updated.capture_text = self.settings.capture_text;
         updated.capture_images = self.settings.capture_images;
         updated.capture_files = self.settings.capture_files;
