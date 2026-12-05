@@ -1,0 +1,4 @@
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Review native font picker preview, cleanup layout, focus and large-font behavior"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Verify compatibility defaults and CI-only Rust tests"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Verify cleanup confirmations, cancellation and failed saves"}
+{"file":".trellis/tasks/12-05-font-picker-cleanup/research/font-family-api.md","reason":"Check actual pinned APIs and family/weight restart behavior"}

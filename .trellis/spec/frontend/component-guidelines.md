@@ -59,22 +59,45 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
 
 ## Typography and settings pages
 
-- `UiFontSize` (10–32, default 15) and `UiFontWeight` (100–900, default 400) are local
-  `settings.json` preferences. Keep the PascalCase keys and serde defaults for old files.
+- `UiFontSize` (10–32, default 15), `UiFontWeight` (100–900, default 400) and the
+  optional `UiFontFamily` are local `settings.json` preferences. Keep the PascalCase keys
+  and serde defaults for old files. A blank family normalizes to `None` = system default.
+- The family picker lists CPUI's own `cpui_render::installed_fonts()` (direct dependency,
+  same pinned revision). Read it on a worker once and cache it: the first call scans font
+  files. Show a spinner, and keep the system-default option usable if the list fails.
+- Put the chosen family first in `FontSet.ui` and keep YaHei UI / YaHei / system UI after
+  it: a missing font or an uncovered character still has the Chinese chain.
 - Size changes publish via `ui.set_theme` only after settings save succeeds. The pinned
   CPUI runner shares a startup `FontSet` between windows; it has no public UI-level
-  font-set setter, so a global weight change requires exiting the tray app and restarting.
-- Keep the Microsoft YaHei UI / Microsoft YaHei / system UI family fallback chain.
+  font-set setter, so family and weight changes require exiting the tray app and
+  restarting. The preview keeps showing the currently loaded family; say so instead of
+  pretending the draft family is live.
 - Preview draft typography with `ui.with_theme(theme.with_font_size(draft_size), ..)`;
   this preserves system text scaling. Use the real `FontKind` returned by `FontSet::add`
   for an explicit `FontWeight::NORMAL` preview stack: text weight is a distance from
   its font stack's regular weight, not an absolute override of the global font set.
+- Hotkey recording: the 「录制」 button and typing into the focused field both record.
+  `Ctrl/⌘` + `A/C/V/X/Z` must stay field commands (`is_edit_shortcut`), everything else
+  goes through `hotkey_text`, which preserves every modifier. The Windows key comes from
+  `key_held`, because CPUI omits it from `Mods`. Multi-modifier combinations such as
+  `Ctrl+Alt+W` are valid and must reach `RegisterHotKey` unchanged.
 - Key settings content by `SettingsPage`; widgets on different pages must not reuse
   each other's cursor or focus IDs. A disappearing hotkey field must explicitly release
   recording/focus suspension because it cannot report lost focus after it is removed.
 - Large fonts need vertical field layouts, scrolling tabs and tooltip-labelled compact
   actions. Popup chrome metrics must match its explicit native card padding. Editor
   height budgets include an input row, footer and at least one row of error feedback.
+
+## Tool windows
+
+- Cleanup is a native tool page, not a stack of cards: `存储概览 / 大条目 / 重复文本`
+  tabs, one active card keyed by page, status and footer outside the scroll area.
+  Overview leads with the total from `UsageScan` and keeps every warning line, rendered
+  as `ui.alert(..).warning()`; destructive tools keep their confirmations, one in-flight
+  operation and background workers unchanged. Only warn when a result really is one
+  (`status_is_warning`), not for every status string.
+- Both secondary windows are resizable with a minimum size, so a large configured font
+  has room; large fonts stack field rows vertically and keep actions reachable.
 
 ## Accessibility
 

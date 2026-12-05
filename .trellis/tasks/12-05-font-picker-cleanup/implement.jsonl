@@ -1,0 +1,4 @@
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Native widget hierarchy, typography, settings-page and accessibility conventions"}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Configuration tests and no-local-build verification rule"}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Preserve failed-save and background cleanup behavior"}
+{"file":".trellis/tasks/12-05-font-picker-cleanup/research/font-family-api.md","reason":"Native installed-font enumeration, fallback chain and restart constraints"}

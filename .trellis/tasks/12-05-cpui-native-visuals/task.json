@@ -19,7 +19,8 @@
   "pr_url": null,
   "subtasks": [],
   "children": [
-    "12-05-settings-fonts"
+    "12-05-settings-fonts",
+    "12-05-font-picker-cleanup"
   ],
   "parent": null,
   "relatedFiles": [],
