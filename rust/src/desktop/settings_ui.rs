@@ -60,6 +60,25 @@ impl Desktop {
             }
         }
 
+        // Any combination pressed while the hotkey row is on screen goes into the
+        // field, not only after 「录制」: Ctrl+Alt+W types nothing, so a user who
+        // clicks the field and presses it would otherwise see no effect at all.
+        // Frame-level on purpose: a field that loses focus between frames cannot
+        // be relied on to report the key.
+        if !self.recording && self.settings_page == SettingsPage::General {
+            let typed = ui
+                .input()
+                .shortcuts
+                .last()
+                .copied()
+                .filter(|shortcut| super::records_typed_hotkey(*shortcut))
+                .and_then(super::hotkey_text);
+            if let Some(typed) = typed {
+                self.settings.hotkey = typed;
+                self.settings.error = None;
+            }
+        }
+
         if !self.recording && !escape_handled && ui.key_pressed(Key::Escape) {
             self.settings_focus = false;
             crate::apply_hotkey();
@@ -238,21 +257,6 @@ impl Desktop {
                                     if active && response.focused() && !self.settings_focus {
                                         crate::suspend_hotkey();
                                         self.settings_focus = true;
-                                    }
-                                    // Typing a combination into the field records it
-                                    // too: Ctrl+Alt+W types nothing, so without this a
-                                    // user who skips 「录制」 sees no effect at all.
-                                    if active && response.focused() && !self.recording {
-                                        if let Some(typed) =
-                                            ui.input().shortcuts.last().and_then(|&shortcut| {
-                                                (!super::is_edit_shortcut(shortcut))
-                                                    .then(|| super::hotkey_text(shortcut))
-                                                    .flatten()
-                                            })
-                                        {
-                                            self.settings.hotkey = typed;
-                                            self.settings.error = None;
-                                        }
                                     }
                                     if (!active || !response.focused()) && self.settings_focus {
                                         crate::apply_hotkey();

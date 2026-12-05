@@ -331,7 +331,12 @@ pub(super) enum BinScopeChip {
 #[derive(Default)]
 pub(super) struct CleanupState {
     page: CleanupPage,
-    usage: Vec<String>,
+    /// One row per machine, as the overview table shows it.
+    usage_rows: Vec<UsageRow>,
+    /// Sidecars, unreadable databases and the other symptoms, verbatim.
+    usage_notes: Vec<String>,
+    /// The totals line under the table.
+    usage_summary: String,
     usage_running: bool,
     /// Total bytes of the last report, for the overview's headline figure.
     usage_total: Option<u64>,
@@ -356,6 +361,18 @@ impl CleanupState {
             ..CleanupState::default()
         }
     }
+}
+
+/// A machine as its row in the overview table: already formatted, because the
+/// numbers are read from disk rather than computed per frame.
+pub(super) struct UsageRow {
+    pub(super) machine: String,
+    pub(super) dbs: String,
+    pub(super) size: String,
+    pub(super) images: String,
+    pub(super) texts: String,
+    pub(super) rows: String,
+    pub(super) newest: String,
 }
 
 // ------------------------------------------------------------------- the app
@@ -1042,7 +1059,9 @@ impl Desktop {
                 // finish before CPUI has created it.
                 self.cleanup.usage_running = false;
                 self.cleanup.usage_total = Some(scan.db_bytes + scan.blob_bytes);
-                self.cleanup.usage = usage_lines(&scan);
+                self.cleanup.usage_rows = usage_rows(&scan);
+                self.cleanup.usage_notes = usage_notes(&scan);
+                self.cleanup.usage_summary = usage_summary(&scan);
             }
             Event::Fonts(names) => {
                 self.fonts_loading = false;
@@ -1589,29 +1608,32 @@ fn centered_in_area(area: win::RECT, width: f32, height: f32, scale: f64) -> (i3
     )
 }
 
-/// The panel, one line per fact: the machines first, then everything that looks
-/// wrong, then the totals. Verbatim from the Win32 cleanup window.
-pub(super) fn usage_lines(scan: &UsageScan) -> Vec<String> {
+/// One row per machine: the numbers the overview table shows.
+pub(super) fn usage_rows(scan: &UsageScan) -> Vec<UsageRow> {
     let now_year = settings::current_year();
+
+    scan.machines
+        .iter()
+        .map(|machine| UsageRow {
+            machine: if machine.local {
+                format!("{}（本机）", machine.machine)
+            } else {
+                machine.machine.clone()
+            },
+            dbs: machine.dbs.to_string(),
+            size: human_bytes(machine.db_bytes + machine.blob_bytes),
+            images: human_bytes(machine.image_bytes),
+            texts: human_bytes(machine.text_bytes),
+            rows: machine.rows.to_string(),
+            newest: time_text(machine.newest_clip_ms, now_year),
+        })
+        .collect()
+}
+
+/// Everything that looks wrong or worth knowing, one line per fact, kept
+/// verbatim from the Win32 cleanup window. `⚠` lines are warnings.
+pub(super) fn usage_notes(scan: &UsageScan) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-
-    for machine in &scan.machines {
-        let name = if machine.local {
-            format!("{}（本机）", machine.machine)
-        } else {
-            machine.machine.clone()
-        };
-
-        lines.push(format!(
-            "{name} · {} 库 · {}（图片 {} / 长文本 {}）· {} 条 · 最新 {}",
-            machine.dbs,
-            human_bytes(machine.db_bytes + machine.blob_bytes),
-            human_bytes(machine.image_bytes),
-            human_bytes(machine.text_bytes),
-            machine.rows,
-            time_text(machine.newest_clip_ms, now_year),
-        ));
-    }
 
     if scan.machines.is_empty() {
         lines.push("这个目录里还没有任何记录。".to_string());
@@ -1665,16 +1687,19 @@ pub(super) fn usage_lines(scan: &UsageScan) -> Vec<String> {
         lines.push(format!("⚠ 历史目录还不存在：{}", scan.root.display()));
     }
 
-    lines.push(format!(
-        "合计 {}（库 {} + .bin {}）· 统计于 {} · 上次全量重扫 {}",
+    lines
+}
+
+/// The totals under the table: what the whole folder takes and when it was last
+/// walked end to end.
+pub(super) fn usage_summary(scan: &UsageScan) -> String {
+    format!(
+        "合计 {}（库 {} + .bin {}）· 上次全量重扫 {}",
         human_bytes(scan.db_bytes + scan.blob_bytes),
         human_bytes(scan.db_bytes),
         human_bytes(scan.blob_bytes),
-        time_text(Some(settings::now_ms()), now_year),
-        time_text(scan.last_scan_ms, now_year),
-    ));
-
-    lines
+        time_text(scan.last_scan_ms, settings::current_year()),
+    )
 }
 
 fn time_text(at: Option<i64>, now_year: u16) -> String {
@@ -1751,6 +1776,13 @@ fn is_edit_shortcut(shortcut: cpui::Shortcut) -> bool {
         )
 }
 
+/// Whether a key pressed in the settings window should go into the hotkey field.
+/// Ctrl or Alt types nothing, so such a combination would otherwise do nothing;
+/// Shift alone types a capital letter and must keep doing that.
+fn records_typed_hotkey(shortcut: cpui::Shortcut) -> bool {
+    (shortcut.mods.ctrl || shortcut.mods.alt) && !is_edit_shortcut(shortcut)
+}
+
 /// True for Ctrl/Cmd plus `key`, read from the raw shortcut list rather than
 /// `shortcut_pressed`: a focused text input would otherwise claim Ctrl+A and
 /// Ctrl+C before the list sees them.
@@ -1810,6 +1842,21 @@ mod tests {
         ));
         assert!(!is_edit_shortcut(
             cpui::Shortcut::parse("ctrl-shift-w").unwrap()
+        ));
+
+        // Which presses fill the field: Ctrl/Alt do; Shift alone must keep
+        // typing a capital letter instead of replacing the hotkey.
+        assert!(records_typed_hotkey(
+            cpui::Shortcut::parse("ctrl-alt-w").unwrap()
+        ));
+        assert!(records_typed_hotkey(
+            cpui::Shortcut::parse("ctrl-w").unwrap()
+        ));
+        assert!(!records_typed_hotkey(
+            cpui::Shortcut::parse("shift-w").unwrap()
+        ));
+        assert!(!records_typed_hotkey(
+            cpui::Shortcut::parse("ctrl-a").unwrap()
         ));
     }
 

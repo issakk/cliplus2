@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cpui::{IconName, Ui};
+use cpui::{IconName, TableColumn, Ui};
 
 use super::{human_bytes, wake, BinScopeChip, CleanupPage, Desktop, Event};
 use crate::log;
@@ -20,9 +20,6 @@ impl Desktop {
             return;
         }
         self.cleanup.usage_running = true;
-        if self.cleanup.usage.is_empty() {
-            self.cleanup.usage = vec!["正在统计…".to_string()];
-        }
 
         let store = Arc::clone(&self.store);
         let tx = self.tx.clone();
@@ -172,29 +169,50 @@ impl Desktop {
             }
         });
         ui.separator();
-        if self.cleanup.usage.is_empty() {
+        if self.cleanup.usage_rows.is_empty() && self.cleanup.usage_summary.is_empty() {
             ui.row().gap(theme.spacing).children(|ui| {
                 ui.spinner();
                 ui.text("正在统计…").muted();
             });
             return;
         }
-        ui.scroll()
-            .w_fill()
-            .h(theme.control_height * 6.5)
-            .children(|ui| {
-                ui.column().w_fill().gap(gap * 0.5).children(|ui| {
-                    for line in &self.cleanup.usage {
-                        if line.starts_with('⚠') {
-                            ui.alert(line).warning();
-                        } else if line.starts_with('·') {
-                            ui.text(line).text_sm().muted();
-                        } else {
-                            ui.text(line).text_sm();
-                        }
-                    }
+        if !self.cleanup.usage_rows.is_empty() {
+            let cell = theme.font_size * 5.5;
+            let columns = [
+                TableColumn::new("机器"),
+                TableColumn::new("库").w(theme.font_size * 3.0),
+                TableColumn::new("占用").w(cell),
+                TableColumn::new("图片").w(cell),
+                TableColumn::new("长文本").w(cell),
+                TableColumn::new("条数").w(theme.font_size * 4.0),
+                TableColumn::new("最新").w(theme.font_size * 9.0),
+            ];
+            ui.table(&columns, self.cleanup.usage_rows.len())
+                .show(|row, index| {
+                    let item = &self.cleanup.usage_rows[index];
+                    row.text(&item.machine);
+                    row.text(&item.dbs).muted();
+                    row.text(&item.size);
+                    row.text(&item.images).muted();
+                    row.text(&item.texts).muted();
+                    row.text(&item.rows).muted();
+                    row.text(&item.newest).muted();
                 });
-            });
+        }
+        ui.column().w_fill().gap(gap * 0.5).children(|ui| {
+            for line in &self.cleanup.usage_notes {
+                if line.starts_with('⚠') {
+                    ui.alert(line).warning();
+                } else if line.starts_with('·') {
+                    ui.text(line).text_sm().muted();
+                } else {
+                    ui.text(line).text_sm();
+                }
+            }
+            if !self.cleanup.usage_summary.is_empty() {
+                ui.text(&self.cleanup.usage_summary).text_sm().muted();
+            }
+        });
     }
 
     fn cleanup_bins_ui(&mut self, ui: &mut Ui<'_>) {

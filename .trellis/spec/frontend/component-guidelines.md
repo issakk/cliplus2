@@ -76,11 +76,14 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
   this preserves system text scaling. Use the real `FontKind` returned by `FontSet::add`
   for an explicit `FontWeight::NORMAL` preview stack: text weight is a distance from
   its font stack's regular weight, not an absolute override of the global font set.
-- Hotkey recording: the 「录制」 button and typing into the focused field both record.
-  `Ctrl/⌘` + `A/C/V/X/Z` must stay field commands (`is_edit_shortcut`), everything else
-  goes through `hotkey_text`, which preserves every modifier. The Windows key comes from
-  `key_held`, because CPUI omits it from `Mods`. Multi-modifier combinations such as
-  `Ctrl+Alt+W` are valid and must reach `RegisterHotKey` unchanged.
+- Hotkey recording: 「录制」 records the next combination, and so does pressing one
+  while the General page is shown (`records_typed_hotkey`: Ctrl or Alt must be held, and
+  `Ctrl/⌘` + `A/C/V/X/Z` stay field commands). Capture is frame-level in `settings_ui`,
+  not read off the field's `Response`: the field can lose focus between frames, and a
+  recorder that depends on it silently never fires. `hotkey_text` preserves every
+  modifier, and the Windows key comes from `key_held` because CPUI omits it from `Mods`.
+  Multi-modifier combinations such as `Ctrl+Alt+W` are valid and must reach
+  `RegisterHotKey` unchanged.
 - Key settings content by `SettingsPage`; widgets on different pages must not reuse
   each other's cursor or focus IDs. A disappearing hotkey field must explicitly release
   recording/focus suspension because it cannot report lost focus after it is removed.
@@ -92,10 +95,11 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
 
 - Cleanup is a native tool page, not a stack of cards: `存储概览 / 大条目 / 重复文本`
   tabs, one active card keyed by page, status and footer outside the scroll area.
-  Overview leads with the total from `UsageScan` and keeps every warning line, rendered
-  as `ui.alert(..).warning()`; destructive tools keep their confirmations, one in-flight
-  operation and background workers unchanged. Only warn when a result really is one
-  (`status_is_warning`), not for every status string.
+  Overview leads with the total from `UsageScan` and shows the machines as a native
+  `ui.table` (机器/库/占用/图片/长文本/条数/最新), with the warning lines below it as
+  `ui.alert(..).warning()` and the totals line as muted text; destructive tools keep their
+  confirmations, one in-flight operation and background workers unchanged. Only warn when
+  a result really is one (`status_is_warning`), not for every status string.
 - Both secondary windows are resizable with a minimum size, so a large configured font
   has room; large fonts stack field rows vertically and keep actions reachable.
 
