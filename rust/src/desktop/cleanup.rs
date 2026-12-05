@@ -93,7 +93,9 @@ impl Desktop {
                             .w_fill()
                             .h(theme.control_height + theme.spacing)
                             .p(theme.spacing * 0.5)
-                            .children(|ui| ui.tabs(&mut self.cleanup.page, &PAGE_OPTIONS));
+                            .children(|ui| {
+                                ui.tabs(&mut self.cleanup.page, &PAGE_OPTIONS);
+                            });
                         let page = self.cleanup.page;
                         ui.card().p(gap).children(|ui| {
                             ui.column().w_fill().gap(gap).children(|ui| {
@@ -208,9 +210,9 @@ impl Desktop {
             (BinScopeChip::Days, "按时间"),
             (BinScopeChip::Count, "按条数"),
         ];
-        ui.row()
-            .w_fill()
-            .children(|ui| ui.tabs(&mut self.cleanup.bins_scope, &scope_options));
+        ui.row().w_fill().children(|ui| {
+            ui.tabs(&mut self.cleanup.bins_scope, &scope_options);
+        });
         let stacked = ui.available_width() < number_width + theme.font_size * 14.0;
         let scope = self.cleanup.bins_scope;
         let (value, range) = match scope {
