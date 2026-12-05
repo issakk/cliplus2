@@ -1799,13 +1799,17 @@ mod tests {
         assert!(shortcut_hotkey_text(cpui::Shortcut::parse("w").unwrap(), false).is_none());
 
         // Field editing stays editing, even though it reaches the same list.
+        // Ctrl+A selects all with or without Shift, so both are commands.
         assert!(is_edit_shortcut(cpui::Shortcut::parse("ctrl-a").unwrap()));
+        assert!(is_edit_shortcut(
+            cpui::Shortcut::parse("ctrl-shift-a").unwrap()
+        ));
         assert!(is_edit_shortcut(cpui::Shortcut::parse("ctrl-v").unwrap()));
         assert!(!is_edit_shortcut(
             cpui::Shortcut::parse("ctrl-alt-w").unwrap()
         ));
         assert!(!is_edit_shortcut(
-            cpui::Shortcut::parse("ctrl-shift-a").unwrap()
+            cpui::Shortcut::parse("ctrl-shift-w").unwrap()
         ));
     }
 
