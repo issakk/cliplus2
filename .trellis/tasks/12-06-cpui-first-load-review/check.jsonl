@@ -1,0 +1,3 @@
+{"file":".trellis/spec/frontend/component-guidelines.md","reason":"Verify real layout, keyboard ownership, typography and IME behavior"}
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Preserve immutable synchronized records and sidecar ownership invariants"}
+{"file":".trellis/tasks/12-06-cpui-first-load-review/research/review-context.md","reason":"Review exact scope and honor CI-only compilation restrictions"}
