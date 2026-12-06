@@ -57,6 +57,28 @@ CPUI is pinned by revision in `rust/Cargo.toml`. Read the API from that checkout
 - The IME target is a zero-sized `ui.canvas(0, 0).focusable().ime()` declared before the
   search input, with `ui.set_ime_caret` giving the candidate window a one-pixel caret.
 
+## Window lifecycle
+
+- CPUI creates every window hidden and calls `set_visible(true)` only after its first frame.
+  Work that needs the native HWND — the window icon, `find_own_visible_window`, and the
+  attach-to-foreground fallback for a hotkey summon — finds nothing on that frame, so its
+  request must stay armed and be retried: `focus_native_window` in `desktop.rs` does it for
+  all four windows. Never `take` a focus flag and drop it when the window is not there yet.
+- A close requested through `AppControl` (from `App::update`) is carried out **after**
+  `update` returns, and CPUI runs no second `update` for it. Anything that waits on the
+  window actually being gone (`pending_paste`) needs an explicit `wake` after that close;
+  otherwise it waits for an unrelated event and then acts on whatever has focus by then.
+- Keyboard ownership is real focus, not a bool. Moving the list selection with ↑↓/PageUp/
+  PageDown must also move CPUI's focus to the list target (`want_list_focus`), or the still
+  focused search box handles Backspace and Delete a second time on top of the list
+  handlers. `Ctrl+Tab` re-arms `popup_search_focus_pending`, because CPUI moves focus for
+  every Tab it sees regardless of the modifier.
+- Test layout by rendering it, not by re-deriving its arithmetic: a `cfg(test)` harness that
+  frames `popup_ui` into `Context::new(Theme::dark())` + `Offscreen` of the real popup size,
+  then asserts the newest rows exist in the accessibility tree inside the window. Helper-only
+  tests that recompute the implementation's own formula cannot catch a blank or clipped
+  first frame.
+
 ## Typography and settings pages
 
 - `UiFontSize` (10–32, default 15), `UiFontWeight` (100–900, default 400) and the
