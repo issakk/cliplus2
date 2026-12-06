@@ -7,10 +7,7 @@ use crate::{log, win};
 
 impl Desktop {
     pub(super) fn edit_ui(&mut self, ui: &mut Ui<'_>) {
-        if std::mem::take(&mut self.edit_focus_pending) {
-            ui.focus_window();
-            super::take_foreground("ClipPlus 编辑");
-        }
+        super::focus_native_window(ui, &mut self.edit_focus_pending, "ClipPlus 编辑");
 
         let composing = !ui.input().preedit.is_empty();
 

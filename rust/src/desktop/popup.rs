@@ -15,13 +15,9 @@ impl Desktop {
     pub(super) fn popup_ui(&mut self, ui: &mut Ui<'_>) {
         let focus_search = std::mem::take(&mut self.popup_search_focus_pending);
         let mut want_search_focus = focus_search;
-        if std::mem::take(&mut self.popup_focus_pending) || focus_search {
-            // A hotkey can summon a window into the foreground of another app;
-            // winit's create is not dependable about activation there. The same
-            // call brings the popup back after its editor closes.
-            ui.focus_window();
-            super::take_foreground("ClipPlus");
-        }
+        self.popup_focus_pending |= focus_search;
+        // Hotkey summons and editor returns need the native foreground fallback.
+        super::focus_native_window(ui, &mut self.popup_focus_pending, "ClipPlus");
 
         // Remembered every frame; `begin_close_popup` writes the last pair to
         // settings when the window actually goes away.
@@ -74,26 +70,29 @@ impl Desktop {
         // reads below would otherwise also paste or move the list under it.
         let focus_owned = self.list_focused || self.search_focused;
 
+        // Navigation must move real focus as well as the selected row.
+        let mut want_list_focus = false;
         let mut action: Option<Action> = None;
         if !dialog_open && !composing {
             if !menu_open && focus_owned {
                 let page = page_rows(self.visible_rows);
                 if raw_key(ui, Key::Up) {
                     self.move_caret(-1, shift);
+                    want_list_focus = true;
                 }
                 if raw_key(ui, Key::Down) {
                     self.move_caret(1, shift);
+                    want_list_focus = true;
                 }
                 if raw_key(ui, Key::PageUp) {
                     self.move_caret(-page, shift);
+                    want_list_focus = true;
                 }
                 if raw_key(ui, Key::PageDown) {
                     self.move_caret(page, shift);
+                    want_list_focus = true;
                 }
 
-                if raw_key(ui, Key::Delete) && self.list_focused {
-                    action = Some(Action::Delete);
-                }
                 if command_key(ui, 'p') {
                     action = Some(Action::Pin);
                 }
@@ -106,33 +105,13 @@ impl Desktop {
                 if command_key(ui, 'e') {
                     action = Some(Action::Edit);
                 }
-                if command_key(ui, 'a') && self.list_focused {
-                    action = Some(Action::SelectAll);
-                }
                 if command && raw_key(ui, Key::Tab) {
                     // Focus stays where it was: main's tab shortcut never moved
-                    // the caret out of the search box.
+                    // the caret out of the search box. CPUI moves it for every
+                    // Tab it sees, so ask for the box back on the next frame.
                     self.cycle_tab(if shift { -1 } else { 1 });
+                    self.popup_search_focus_pending = true;
                     ui.request_repaint();
-                }
-
-                // The list's IME canvas claims editing keys but has no text of
-                // its own; keep Backspace and Space working on the query the
-                // way the Win32 list forwarded its WM_CHAR. Printable input is
-                // appended where the search box is declared.
-                if self.list_focused {
-                    if raw_key(ui, Key::Backspace) {
-                        let _ = self.query.pop();
-                        self.needs_refresh = true;
-                        want_search_focus = true;
-                        ui.request_repaint();
-                    }
-                    if raw_key(ui, Key::Space) && ui.input().text.is_empty() {
-                        self.query.push(' ');
-                        self.needs_refresh = true;
-                        want_search_focus = true;
-                        ui.request_repaint();
-                    }
                 }
             }
         }
@@ -212,7 +191,6 @@ impl Desktop {
         let mut search_group_hovered = false;
         let mut other_focus = false;
         let mut menu_alive = false;
-        let mut want_list_focus = false;
         let mut list_focus_response = None;
         let mut thumb_requests: Vec<String> = Vec::new();
 
@@ -608,6 +586,35 @@ impl Desktop {
         // or a filter control that is still handling its own popup. The raw key
         // reads above consult this before touching the list.
         if let Some(response) = search_response {
+            // Use the actual owner before applying navigation's focus request:
+            // search may already have edited this frame, or regained focus via Tab.
+            let list_owned_keyboard = !response.focused()
+                && list_focus_response.is_some_and(|response| response.focused());
+            if list_owned_keyboard && !dialog_open && !composing && !menu_open {
+                if raw_key(ui, Key::Delete) {
+                    action = Some(Action::Delete);
+                }
+                if command_key(ui, 'a') {
+                    action = Some(Action::SelectAll);
+                }
+                // The IME target has no text; forward its editing to the query.
+                if raw_key(ui, Key::Backspace) {
+                    let _ = self.query.pop();
+                    self.needs_refresh = true;
+                    want_search_focus = true;
+                    ui.request_repaint();
+                }
+                if raw_key(ui, Key::Space) && ui.input().text.is_empty() {
+                    self.query.push(' ');
+                    self.needs_refresh = true;
+                    want_search_focus = true;
+                    ui.request_repaint();
+                }
+            }
+            if response.focused() && response.changed() {
+                want_search_focus = true;
+            }
+
             // A control picked with the pointer hands the keyboard back to the
             // search box. Reached with Tab, it keeps the keyboard so Space and
             // the arrow keys keep working on it.
@@ -620,10 +627,12 @@ impl Desktop {
             } else if other_focus {
                 self.search_focused = false;
                 self.list_focused = false;
-            } else if self.list_focused {
+            } else if (want_list_focus || menu_alive) && self.list_focused {
+                // The row menu keeps the list as its return-focus target.
                 self.search_focused = false;
             } else {
                 self.search_focused = response.focused();
+                self.list_focused = list_owned_keyboard;
             }
 
             if search_group_hovered && ui.input().pressed {
@@ -643,6 +652,7 @@ impl Desktop {
             {
                 let rows = ((scroll.abs() / row_step).round() as isize).max(1);
                 self.move_caret(if scroll > 0.0 { rows } else { -rows }, false);
+                want_list_focus = true;
                 ui.request_repaint();
             }
 
@@ -728,6 +738,7 @@ impl Desktop {
         if want_list_focus && self.list_focused {
             if let Some(response) = list_focus_response {
                 ui.focus(&response);
+                self.search_focused = false;
             }
         }
 
@@ -1005,6 +1016,7 @@ fn raw_key(ui: &Ui<'_>, key: Key) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::ClipSummary;
     use crate::settings;
 
     #[test]
@@ -1088,5 +1100,335 @@ mod tests {
         assert_eq!(page_rows(3), 2);
         // The minimum window still has somewhere to go.
         assert_eq!(page_rows(1), 1);
+    }
+
+    #[test]
+    fn the_default_popup_height_is_not_starved_by_its_chrome() {
+        let theme = Theme::dark().with_font_size(super::super::UI_FONT_SIZE);
+        let content = (theme.font_size * 4.0 / 3.0).ceil()
+            + (theme.font_size_sm * 4.0 / 3.0).ceil()
+            + theme.spacing * 0.75 * 1.25;
+        let (_, row_step) = popup_row_heights(&theme, content);
+        let available = super::super::POPUP_HEIGHT - popup_chrome_height(&theme);
+        let rows = list_layout(300, available, row_step).1;
+        assert!(
+            rows >= 4,
+            "the default 620x{} popup only holds {rows} rows",
+            super::super::POPUP_HEIGHT
+        );
+    }
+
+    /// Frame the real popup without App::update or a native window.
+    struct Harness {
+        desktop: Desktop,
+        scratch: std::path::PathBuf,
+    }
+
+    impl cpui::App for Harness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            // Keep direct fixtures through CPUI's layout/focus passes, not Store queries.
+            self.desktop.seen_query = self.desktop.query.clone();
+            self.desktop.needs_refresh = false;
+            self.desktop.popup_ui(ui);
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.scratch);
+        }
+    }
+
+    fn clip(index: usize) -> ClipSummary {
+        ClipSummary {
+            stem: format!("stem-{index}"),
+            preview: format!("clip {index}"),
+            meta: format!("文本 · 12-01 12:00 · 本机 {index}"),
+            pinned: false,
+            has_blob: false,
+            kind: ClipKind::Text,
+            preview_hits: Vec::new(),
+            meta_hits: Vec::new(),
+        }
+    }
+
+    fn harness_with(items: Vec<ClipSummary>) -> Harness {
+        let root = std::env::temp_dir().join(format!(
+            "clipplus-popup-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time since epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).expect("an isolated popup test directory");
+        let settings = settings::Settings {
+            sync_root: root.clone(),
+            machine_id: "test".to_string(),
+            ..settings::Settings::default()
+        };
+        let store = std::sync::Arc::new(crate::store::Store::new(settings));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_, font_preview) = super::super::font_options("ClipPlus test", None, 15, 400);
+        let mut desktop = Desktop::new(store, rx, tx, font_preview);
+        // Match open_popup's ownership and newest selection without reading history.
+        desktop.popup_open = true;
+        desktop.search_focused = true;
+        desktop.query.clear();
+        desktop.seen_query.clear();
+        desktop.needs_refresh = false;
+        desktop.scroll_to_caret = true;
+        desktop.tabs = vec![crate::store::MachineTab {
+            id: None,
+            label: "全部".to_string(),
+        }];
+        desktop.caret = items.len().saturating_sub(1);
+        desktop.selected.clear();
+        if !items.is_empty() {
+            desktop.selected.insert(desktop.caret);
+        }
+        desktop.anchor = desktop.caret;
+        desktop.items = items;
+        Harness {
+            desktop,
+            scratch: root,
+        }
+    }
+
+    fn surface(width: f32, height: f32) -> (cpui::Context, cpui::Offscreen) {
+        let ctx = cpui::Context::new(Theme::dark().with_font_size(super::super::UI_FONT_SIZE));
+        let target = cpui::Offscreen::new(width, height, 1.0).expect("an offscreen popup surface");
+        (ctx, target)
+    }
+
+    fn frame(
+        harness: &mut Harness,
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+    ) -> cpui::accesskit::TreeUpdate {
+        ctx.frame(target, harness);
+        ctx.accessibility()
+    }
+
+    fn painted_text<'a>(
+        tree: &'a cpui::accesskit::TreeUpdate,
+        role: cpui::accesskit::Role,
+        text: &str,
+    ) -> Option<&'a cpui::accesskit::Node> {
+        tree.nodes.iter().find_map(|(_, node)| {
+            (node.role() == role && (node.value() == Some(text) || node.label() == Some(text)))
+                .then_some(node)
+        })
+    }
+
+    fn search_node(
+        tree: &cpui::accesskit::TreeUpdate,
+    ) -> (cpui::accesskit::NodeId, &cpui::accesskit::Node) {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == cpui::accesskit::Role::TextInput)
+            .map(|(id, node)| (*id, node))
+            .expect("the popup search input")
+    }
+
+    fn assert_inside(node: &cpui::accesskit::Node, width: f32, height: f32) {
+        let bounds = node.bounds().expect("painted bounds");
+        assert!(
+            bounds.x1 > bounds.x0
+                && bounds.y1 > bounds.y0
+                && bounds.x0 >= -0.5
+                && bounds.y0 >= -0.5
+                && bounds.x1 <= f64::from(width) + 0.5
+                && bounds.y1 <= f64::from(height) + 0.5,
+            "empty or out-of-window bounds in {width}x{height}: {bounds:?}"
+        );
+    }
+
+    fn assert_dock_inside(tree: &cpui::accesskit::TreeUpdate, width: f32, height: f32) {
+        use cpui::accesskit::Role;
+        for (role, text) in [
+            (Role::Tab, "全部"),
+            (Role::Button, "应用"),
+            (Role::Button, "标题"),
+            (Role::ComboBox, "全部类型"),
+            (Role::ComboBox, "不限时间"),
+            (Role::Button, "搜索帮助"),
+        ] {
+            let node = painted_text(tree, role, text)
+                .unwrap_or_else(|| panic!("missing dock control: {text}"));
+            assert_inside(node, width, height);
+        }
+        let (_, search) = search_node(tree);
+        assert_inside(search, width, height);
+    }
+
+    fn assert_keyboard_owner(harness: &Harness, tree: &cpui::accesskit::TreeUpdate, list: bool) {
+        let (search, _) = search_node(tree);
+        assert_eq!(harness.desktop.list_focused, list);
+        assert_eq!(harness.desktop.search_focused, !list);
+        assert_eq!(tree.focus == search, !list);
+    }
+
+    #[test]
+    fn the_first_two_frames_paint_newest_rows_and_the_dock_inside_the_window() {
+        use cpui::accesskit::Role;
+        for (width, height) in [
+            (super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT),
+            (892.0, 607.0),
+        ] {
+            let mut harness = harness_with((0usize..300).map(clip).collect());
+            let (mut ctx, mut target) = surface(width, height);
+            for _ in 0..2 {
+                let tree = frame(&mut harness, &mut ctx, &mut target);
+                let newest = painted_text(&tree, Role::Label, "clip 299")
+                    .expect("the newest clip is painted");
+                assert_inside(newest, width, height);
+                let meta = painted_text(&tree, Role::Label, &clip(299).meta)
+                    .expect("the newest clip's second line is painted");
+                assert_inside(meta, width, height);
+                let tab = painted_text(&tree, Role::Tab, "全部").unwrap();
+                assert!(newest.bounds().unwrap().y1 <= meta.bounds().unwrap().y0);
+                assert!(meta.bounds().unwrap().y1 <= tab.bounds().unwrap().y0);
+                assert_dock_inside(&tree, width, height);
+                assert_keyboard_owner(&harness, &tree, false);
+
+                let painted = (290..300)
+                    .filter(|index| {
+                        painted_text(&tree, Role::Label, &format!("clip {index}")).is_some()
+                    })
+                    .count();
+                assert!(
+                    painted >= 4,
+                    "only {painted} newest rows in {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_history_paints_its_hint_and_dock_inside_the_first_two_frames() {
+        let mut harness = harness_with(Vec::new());
+        let (width, height) = (super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT);
+        let (mut ctx, mut target) = surface(width, height);
+        for _ in 0..2 {
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+            let hint = painted_text(
+                &tree,
+                cpui::accesskit::Role::Label,
+                super::super::HINT_WHEN_EMPTY,
+            )
+            .expect("the empty hint is painted");
+            assert_inside(hint, width, height);
+            assert_dock_inside(&tree, width, height);
+        }
+    }
+
+    #[test]
+    fn down_or_wheel_then_backspace_edits_once_and_returns_focus_to_search() {
+        for wheel in [false, true] {
+            let mut harness = harness_with((0..3).map(clip).collect());
+            harness.desktop.query = "abcd".to_string();
+            let (mut ctx, mut target) =
+                surface(super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT);
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+            assert_keyboard_owner(&harness, &tree, false);
+            if wheel {
+                let bounds = search_node(&tree).1.bounds().unwrap();
+                ctx.input.pointer = Some((
+                    (bounds.x0 + bounds.x1) as f32 / 2.0,
+                    (bounds.y0 + bounds.y1) as f32 / 2.0,
+                ));
+                ctx.input.scroll = -ROW_HEIGHT;
+            } else {
+                ctx.input.push_key(Key::Down);
+            }
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+            assert_keyboard_owner(&harness, &tree, true);
+            assert_eq!(harness.desktop.caret, if wheel { 1 } else { 2 });
+            assert_eq!(harness.desktop.query, "abcd");
+            ctx.input.push_key(Key::Backspace);
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+            assert_eq!(harness.desktop.query, "abc");
+            assert_keyboard_owner(&harness, &tree, false);
+        }
+    }
+
+    #[test]
+    fn same_frame_navigation_does_not_rehandle_search_backspace_or_delete() {
+        for (key, expected) in [(Key::Backspace, "abc"), (Key::Delete, "abcd")] {
+            let mut harness = harness_with((0..3).map(clip).collect());
+            let (mut ctx, mut target) =
+                surface(super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT);
+            // Frame one settles autofocus, frame two types. Typing leaves the
+            // caret after the text, so which character the editor drops is
+            // known instead of depending on its focus policy.
+            frame(&mut harness, &mut ctx, &mut target);
+            ctx.input.text = "abcd".to_string();
+            frame(&mut harness, &mut ctx, &mut target);
+            assert_eq!(harness.desktop.query, "abcd");
+            ctx.input.push_key(Key::Down);
+            ctx.input.push_key(key);
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+            assert_eq!(harness.desktop.query, expected);
+            assert!(harness.desktop.delete_stems.is_empty());
+            assert_keyboard_owner(&harness, &tree, key == Key::Delete);
+        }
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_machines_and_preserves_search_focus_on_the_refocus_frame() {
+        let mut harness = harness_with((0..3).map(clip).collect());
+        harness.desktop.query = "abcd".to_string();
+        harness.desktop.tabs.push(crate::store::MachineTab {
+            id: Some("test".to_string()),
+            label: "本机".to_string(),
+        });
+        let (mut ctx, mut target) = surface(super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT);
+        frame(&mut harness, &mut ctx, &mut target);
+        ctx.input.command = true;
+        ctx.input.push_key(Key::Tab);
+        frame(&mut harness, &mut ctx, &mut target);
+        ctx.input.command = false;
+        let tree = frame(&mut harness, &mut ctx, &mut target);
+        assert_eq!(harness.desktop.tab.as_deref(), Some("test"));
+        assert_eq!(harness.desktop.query, "abcd");
+        assert!(!harness.desktop.popup_search_focus_pending);
+        // Offscreen has no visible HWND, so the native refocus stays armed.
+        assert!(harness.desktop.popup_focus_pending);
+        assert_keyboard_owner(&harness, &tree, false);
+    }
+
+    #[test]
+    fn tab_and_shift_tab_back_to_search_do_not_delete_history() {
+        for shift in [false, true] {
+            let mut harness = harness_with((0..3).map(clip).collect());
+            let (mut ctx, mut target) =
+                surface(super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT);
+            frame(&mut harness, &mut ctx, &mut target);
+            ctx.input.text = "abcd".to_string();
+            frame(&mut harness, &mut ctx, &mut target);
+            assert_eq!(harness.desktop.query, "abcd");
+            ctx.input.push_key(Key::Down);
+            frame(&mut harness, &mut ctx, &mut target);
+            ctx.input.shift = shift;
+            let mut reached_search = false;
+            for _ in 0..10 {
+                ctx.input.push_key(Key::Tab);
+                let tree = frame(&mut harness, &mut ctx, &mut target);
+                if tree.focus == search_node(&tree).0 {
+                    reached_search = true;
+                    break;
+                }
+            }
+            assert!(reached_search, "Tab reaches the search input");
+            ctx.input.shift = false;
+            ctx.input.push_key(Key::Delete);
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+            // What the text editor does with Delete is CPUI's business; the
+            // history must never see that key from the search box.
+            assert!(harness.desktop.delete_stems.is_empty());
+            assert_keyboard_owner(&harness, &tree, false);
+        }
     }
 }

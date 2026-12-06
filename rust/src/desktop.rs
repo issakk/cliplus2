@@ -1212,6 +1212,8 @@ impl Desktop {
                 Some(payload) => {
                     self.pending_paste = Some(payload);
                     self.close_popup(app);
+                    // CPUI closes after update; wake once more to deliver the paste.
+                    wake(&self.waker);
                 }
                 None => log::warn(&format!(
                     "nothing pasteable for {}; keeping the popup open",
@@ -1562,22 +1564,36 @@ fn joined_payload(store: &Store, stems: &[String]) -> Option<ClipPayload> {
     joined
 }
 
-/// CPUI's `focus_window` is a plain `SetForegroundWindow`; Windows can refuse
-/// that for a window summoned by a global hotkey. Back it with the same
-/// attach-to-the-foreground-thread fallback the Win32 popup used.
-pub(super) fn take_foreground(title: &str) {
+/// Back CPUI's foreground request with Win32's thread-attachment fallback.
+/// Returns false until CPUI has shown the window after its first frame.
+pub(super) fn take_foreground(title: &str) -> bool {
     let hwnd = win::find_own_visible_window(title);
     if hwnd == 0 {
         log::warn(&format!(
             "no visible {title} window to bring to the foreground"
         ));
-    } else {
-        // CPUI leaves the window icon to the platform; the Win32 windows had
-        // the app's icon on the title bar and taskbar.
-        win::set_window_icons(hwnd);
-        if !win::force_foreground(hwnd) {
-            log::warn(&format!("could not bring {title} to the foreground"));
-        }
+        return false;
+    }
+
+    // CPUI leaves the window icon to the platform; the Win32 windows had the
+    // app's icon on the title bar and taskbar.
+    win::set_window_icons(hwnd);
+    if !win::force_foreground(hwnd) {
+        log::warn(&format!("could not bring {title} to the foreground"));
+    }
+    true
+}
+
+/// Keep the icon/foreground request armed while CPUI's new window is hidden.
+pub(super) fn focus_native_window(ui: &mut Ui<'_>, pending: &mut bool, title: &str) {
+    if !std::mem::take(pending) {
+        return;
+    }
+
+    ui.focus_window();
+    if !take_foreground(title) {
+        *pending = true;
+        ui.request_repaint();
     }
 }
 

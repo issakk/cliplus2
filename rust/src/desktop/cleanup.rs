@@ -32,10 +32,7 @@ impl Desktop {
     }
 
     pub(super) fn cleanup_ui(&mut self, ui: &mut Ui<'_>) {
-        if std::mem::take(&mut self.cleanup_focus_pending) {
-            ui.focus_window();
-            super::take_foreground("ClipPlus 清理");
-        }
+        super::focus_native_window(ui, &mut self.cleanup_focus_pending, "ClipPlus 清理");
 
         // Whether a question was up when this frame started: Escape that
         // dismisses it must not also close the window behind it.

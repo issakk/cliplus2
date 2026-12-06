@@ -14,10 +14,7 @@ const PAGE_OPTIONS: [(SettingsPage, &str); 3] = [
 
 impl Desktop {
     pub(super) fn settings_ui(&mut self, ui: &mut Ui<'_>) {
-        if std::mem::take(&mut self.settings_focus_pending) {
-            ui.focus_window();
-            super::take_foreground("ClipPlus 设置");
-        }
+        super::focus_native_window(ui, &mut self.settings_focus_pending, "ClipPlus 设置");
 
         // `response.focused()` is per window: it stays true while the window
         // sits in the background. The global hotkey must not stay suspended
