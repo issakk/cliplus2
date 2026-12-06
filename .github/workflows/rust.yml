@@ -143,6 +143,7 @@ jobs:
 
           gh release create latest target/release/ClipPlus.exe \
             --target "${{ github.sha }}" \
+            --latest \
             --title "ClipPlus 最新构建" \
             --notes "main 分支最新一次构建 · commit ${{ github.sha }}"
 
@@ -161,8 +162,13 @@ jobs:
             gh release delete cpui-latest --yes --cleanup-tag
           fi
 
+          # A prerelease, explicitly not `latest`: GitHub marks a new full
+          # release as latest, which would make the documented
+          # /releases/latest/download/ClipPlus.exe serve the preview.
           gh release create cpui-latest target/release/ClipPlus.exe \
             --target "${{ github.sha }}" \
+            --prerelease \
+            --latest=false \
             --title "ClipPlus CPUI 预览构建" \
             --notes "cpui 分支的 CPUI 窗口重构预览，含托盘和真实历史；不是 main 的稳定版，也不是 cpui-spike 探针。commit ${{ github.sha }}"
 

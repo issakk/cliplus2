@@ -137,8 +137,13 @@ jobs:
             gh release delete cpui-spike --yes --cleanup-tag
           fi
 
+          # A prerelease, explicitly not `latest`: a new full release becomes
+          # the repository's latest, which would put the spike at the URL the
+          # shipping exe documents.
           gh release create cpui-spike target/release/ClipPlusCpuiSpike.exe \
             --target "${{ github.sha }}" \
+            --prerelease \
+            --latest=false \
             --title "CPUI spike（一次性原型，非 ClipPlus）" \
             --notes "cpui 分支的探针：只测热键唤起耗时、中文输入与列表绘制，不含任何剪贴板功能。commit ${{ github.sha }}"
 
