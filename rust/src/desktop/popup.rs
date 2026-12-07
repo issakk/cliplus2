@@ -157,6 +157,7 @@ impl Desktop {
             + gap * 4.0)
             .max(super::POPUP_MIN_WIDTH);
         let wanted_height = (chrome_height + row_step * 2.0).max(super::POPUP_MIN_HEIGHT);
+        let mut fitted = false;
         if let Some((x, y)) = ui.window_position() {
             let scale = ui.scale_factor() as f64;
             let anchor = crate::win::POINT {
@@ -169,6 +170,7 @@ impl Desktop {
             let target_width = width.max(wanted_width).min(max_width).ceil();
             let target_height = height.max(wanted_height).min(max_height).ceil();
             if (target_width - width).abs() > 2.0 || (target_height - height).abs() > 2.0 {
+                fitted = true;
                 ui.set_window_size(target_width, target_height);
                 let left = (area.left as f64 / scale) as f32;
                 let top = (area.top as f64 / scale) as f32;
@@ -180,6 +182,35 @@ impl Desktop {
                     ui.set_window_position(nx, ny);
                 }
             }
+        }
+
+        // The first popup a process shows comes up with only a few rows painted
+        // here, and nothing repaints the rest until the wheel moves. CPUI has no
+        // way to ask for a frame that ignores the damage — a repaint request only
+        // carries what changed, and nothing did — so ask for the window one pixel
+        // taller instead: a real resize makes the next frame draw whole, and the
+        // frame after that puts the saved size back. Once per process; the extra
+        // pixel lives for one frame and moves no row. A frame that already has a
+        // size to apply says nothing here, or it would undo that fit.
+        match self.popup_nudge {
+            1 if !fitted => {
+                self.popup_nudge = 2;
+                self.popup_nudge_restore = Some((width, height));
+                ui.set_window_size(width, height + 1.0);
+            }
+            // Asked on two frames: the frame that restores can run before the
+            // resize that grew the window has landed, and asking twice costs one
+            // frame while a missed restore would leave the popup a pixel taller
+            // for the session.
+            2 | 3 => {
+                if let Some((wanted_width, wanted_height)) = self.popup_nudge_restore {
+                    ui.set_window_size(wanted_width, wanted_height);
+                    self.popup_nudge = if self.popup_nudge == 2 { 3 } else { 0 };
+                } else {
+                    self.popup_nudge = 0;
+                }
+            }
+            _ => {}
         }
 
         let (accent, muted, warning) = (theme.accent, theme.muted, theme.warning);
@@ -761,12 +792,13 @@ impl Desktop {
             let rect = list.rect();
             if rect.h > 0.0 && std::mem::take(&mut self.popup_report_frame) {
                 log::info(&format!(
-                    "popup list: x {:.0} y {:.0} w {:.0} h {:.0}, window {width:.0}x{height:.0}, \
-                     {} item(s) in {visible_rows} row(s) of {row_step:.0}",
+                    "popup list: x {:.0} y {:.0} w {:.0} h {:.0}, window {width:.0}x{height:.0} \
+                     at {:.2}x, {} item(s) in {visible_rows} row(s) of {row_step:.0}",
                     rect.x,
                     rect.y,
                     rect.w,
                     rect.h,
+                    ui.scale_factor(),
                     self.items.len()
                 ));
             }

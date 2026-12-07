@@ -419,6 +419,16 @@ pub struct Desktop {
     /// Whether the next frame should log what the list came out as, so a report
     /// of "only a few rows" can be told apart from "the index lost rows".
     popup_report_frame: bool,
+    /// Two-step size nudge for the first popup a process shows: 1 asks for a
+    /// window one pixel taller, 2 and 3 put the size back (twice, so the restore
+    /// still lands if the frame order runs against it). Only a real resize makes
+    /// CPUI draw a frame whole, and that is what the first popup needs.
+    popup_nudge: u8,
+    /// The size to go back to after the nudge, as the frame that nudged saw it.
+    popup_nudge_restore: Option<(f32, f32)>,
+    /// Whether this process has opened the popup before. The first one is the one
+    /// that comes up with a partly drawn list, so it is the only one nudged.
+    popup_shown_before: bool,
     /// Which half of the popup the last keystroke belongs to. Clicking a row
     /// puts it in the list; typing puts it back in the search box.
     list_focused: bool,
@@ -559,6 +569,9 @@ impl Desktop {
             visible_rows: 8,
             popup_redraws: 0,
             popup_report_frame: false,
+            popup_nudge: 0,
+            popup_nudge_restore: None,
+            popup_shown_before: false,
             list_focused: false,
             search_focused: false,
             drag: None,
@@ -691,6 +704,9 @@ impl Desktop {
         self.popup_dialog_open = false;
         self.popup_redraws = 2;
         self.popup_report_frame = true;
+        self.popup_nudge = if self.popup_shown_before { 0 } else { 1 };
+        self.popup_nudge_restore = None;
+        self.popup_shown_before = true;
         self.refresh(true);
 
         let current = crate::current_settings();
