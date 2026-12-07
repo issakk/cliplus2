@@ -428,6 +428,20 @@ pub struct Desktop {
     /// Frames left to read the popup's pixels back from the window, to check that
     /// what was laid out also reached the screen.
     popup_pixels: u8,
+    /// Frames left to mark the popup's client area as needing a full repaint, so
+    /// CPUI copies its whole buffer to the window instead of only the rectangles
+    /// this frame painted. A window starts out holding what the screen had where
+    /// it appeared, and a partial copy left the rest showing.
+    popup_full_frames: u8,
+    /// Two-step size nudge for the first popup a process shows: 1 asks for a window
+    /// one pixel taller, 2 and 3 put the size back. Only a real resize makes CPUI
+    /// draw a frame whole rather than the damage alone.
+    popup_nudge: u8,
+    /// The size to go back to after the nudge, as the frame that nudged saw it.
+    popup_nudge_restore: Option<(f32, f32)>,
+    /// Whether this process has opened the popup before. The first one is the one
+    /// that comes up partly drawn, so it is the only one nudged.
+    popup_shown_before: bool,
     /// Which half of the popup the last keystroke belongs to. Clicking a row
     /// puts it in the list; typing puts it back in the search box.
     list_focused: bool,
@@ -570,6 +584,10 @@ impl Desktop {
             popup_redraws: 0,
             popup_report_frames: 0,
             popup_pixels: 0,
+            popup_full_frames: 0,
+            popup_nudge: 0,
+            popup_nudge_restore: None,
+            popup_shown_before: false,
             list_focused: false,
             search_focused: false,
             drag: None,
@@ -703,6 +721,10 @@ impl Desktop {
         self.popup_redraws = 2;
         self.popup_report_frames = 2;
         self.popup_pixels = 2;
+        self.popup_full_frames = 6;
+        self.popup_nudge = if self.popup_shown_before { 0 } else { 1 };
+        self.popup_nudge_restore = None;
+        self.popup_shown_before = true;
         self.refresh(true);
         self.scroll_to_end = true;
         self.scroll_to_caret = false;

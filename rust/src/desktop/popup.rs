@@ -34,6 +34,41 @@ impl Desktop {
         let (width, height) = ui.window_size();
         self.popup_size = Some((width.round() as i32, height.round() as i32));
 
+        // CPUI copies the window buffer to the screen as one of two things: the
+        // rectangles this frame painted, or the whole buffer. It takes the whole
+        // buffer when the window has a pending update region. A window's client
+        // area starts out holding what the screen had where it appeared, so the
+        // partial copies left most of the popup showing the window that had been
+        // behind it — the "only a few rows" picture, with the rest of the list
+        // being someone else's pixels. Keep the region pending for the first
+        // frames, so each of them lands whole.
+        if self.popup_full_frames > 0 {
+            if crate::win::invalidate_client("ClipPlus") {
+                self.popup_full_frames -= 1;
+                ui.request_repaint();
+            }
+        }
+
+        // The other half: only a real resize makes CPUI draw a frame whole rather
+        // than the damage alone. Ask for one pixel more and put the size back two
+        // frames later. Once per process; the extra pixel moves no row.
+        match self.popup_nudge {
+            1 => {
+                self.popup_nudge = 2;
+                self.popup_nudge_restore = Some((width, height));
+                ui.set_window_size(width, height + 1.0);
+            }
+            2 | 3 => {
+                if let Some((wanted_width, wanted_height)) = self.popup_nudge_restore {
+                    ui.set_window_size(wanted_width, wanted_height);
+                    self.popup_nudge = if self.popup_nudge == 2 { 3 } else { 0 };
+                } else {
+                    self.popup_nudge = 0;
+                }
+            }
+            _ => {}
+        }
+
         // The Win32 popup wrote the layout when a move or stretch ended, not
         // when a row was clicked. Compare the release layout with the one from
         // the press so only a real move or resize is persisted.
@@ -815,11 +850,10 @@ impl Desktop {
             }
         }
 
-        // What the screen actually shows, band by band down the list: a band that
-        // reads as the window background has nothing drawn in it. The tree can be
-        // right while the pixels are not, and that is the one thing no line before
-        // this could see. Two reads, on the first frames whose window is visible,
-        // so the first picture the user sees is one of them.
+        // What reached the screen, checked against the colours the theme paints:
+        // every row carries its own background, so a band of the list that still
+        // reads as the window background has nothing of ours in it. Two reads, on
+        // the first frames whose window is visible.
         if self.popup_pixels > 0 {
             if let Some(boxed) = list_response
                 .map(|list| list.rect())
@@ -835,31 +869,35 @@ impl Desktop {
                             (y * scale).round() as i32,
                         )
                     };
-                    // Inside the window's padding, where nothing is ever drawn.
-                    match pixel(width - 3.0, 3.0) {
-                        Some(blank) => {
-                            self.popup_pixels -= 1;
-                            let step = boxed.h / visible_rows.max(1) as f32;
-                            let mut bands = String::new();
-                            for band in 0..visible_rows.clamp(1, 8) {
-                                let y = boxed.y + step * (band as f32 + 0.5);
-                                let mut drawn = 0u8;
-                                for share in [0.08, 0.5, 0.92] {
-                                    if pixel(boxed.x + boxed.w * share, y) != Some(blank) {
-                                        drawn += 1;
-                                    }
-                                }
-                                if band > 0 {
-                                    bands.push(' ');
-                                }
-                                bands.push(char::from(b'0' + drawn));
+                    // `GetPixel` is `0x00bbggrr`; the theme says what our rows are,
+                    // and anything else (an older frame, another window) is not ours.
+                    let ours = |color: Color| {
+                        let r = (color.r * 255.0).round() as u32;
+                        let g = (color.g * 255.0).round() as u32;
+                        let b = (color.b * 255.0).round() as u32;
+                        r | (g << 8) | (b << 16)
+                    };
+                    let (surface, muted) = (ours(theme.surface), ours(theme.muted));
+                    self.popup_pixels -= 1;
+                    let step = boxed.h / visible_rows.max(1) as f32;
+                    let mut bands = String::new();
+                    for band in 0..visible_rows.clamp(1, 8) {
+                        let y = boxed.y + step * (band as f32 + 0.5);
+                        let mut found = 0u8;
+                        for share in [0.02, 0.05, 0.5] {
+                            match pixel(boxed.x + boxed.w * share, y) {
+                                Some(pixel) if pixel == surface || pixel == muted => found += 1,
+                                _ => {}
                             }
-                            log::info(&format!(
-                                "popup pixels: {bands} of 3 samples per row, top row first"
-                            ));
                         }
-                        None => log::info("popup pixels: the window cannot be read back"),
+                        if band > 0 {
+                            bands.push(' ');
+                        }
+                        bands.push(char::from(b'0' + found));
                     }
+                    log::info(&format!(
+                        "popup pixels: {bands} of 3 samples per row that are ours, top row first"
+                    ));
                 }
             }
         }

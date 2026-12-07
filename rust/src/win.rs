@@ -1853,6 +1853,26 @@ pub fn find_own_visible_window(title: &str) -> HWND {
     search.found
 }
 
+/// Marks the whole client area of the visible window `title` as needing a
+/// repaint, without erasing it, and returns whether such a window was found.
+///
+/// CPUI's presenter copies the window buffer to the screen in two ways: only the
+/// rectangles a frame painted, or the whole buffer. It takes the whole buffer when
+/// the window has a pending update region, which is what this sets. A window's
+/// client area starts out holding whatever the screen had where it appeared, so
+/// after a couple of partial copies the popup showed the window that had been
+/// behind it until something repainted those rectangles.
+pub fn invalidate_client(title: &str) -> bool {
+    let hwnd = find_own_visible_window(title);
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+    true
+}
+
 /// One pixel of `hwnd`'s client area, as the system currently shows it; `None`
 /// when the window cannot be read.
 ///
