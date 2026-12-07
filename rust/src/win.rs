@@ -821,8 +821,6 @@ extern "system" {
     pub fn FrameRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub fn DeleteDC(hdc: HDC) -> i32;
-    /// One pixel of a device context, as `0x00bbggrr`. `u32::MAX` is `CLR_INVALID`.
-    pub fn GetPixel(hdc: HDC, x: i32, y: i32) -> u32;
     pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
     pub fn StretchBlt(
         hdc_dest: HDC,
@@ -1871,25 +1869,6 @@ pub fn invalidate_client(title: &str) -> bool {
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
     true
-}
-
-/// One pixel of `hwnd`'s client area, as the system currently shows it; `None`
-/// when the window cannot be read.
-///
-/// This is how the app checks that what it laid out also reached the screen:
-/// the tree can be right while the pixels are not, and nothing inside the
-/// framework can tell the difference.
-pub fn client_pixel(hwnd: HWND, x: i32, y: i32) -> Option<u32> {
-    unsafe {
-        let dc = GetDC(hwnd);
-        if dc == 0 {
-            return None;
-        }
-        let pixel = GetPixel(dc, x, y);
-        ReleaseDC(hwnd, dc);
-        // `CLR_INVALID` means the point is outside the device or the read failed.
-        (pixel != u32::MAX).then_some(pixel)
-    }
 }
 
 pub fn set_foreground(hwnd: HWND) -> bool {

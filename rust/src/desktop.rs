@@ -415,19 +415,6 @@ pub struct Desktop {
     scroll_to_end: bool,
     needs_refresh: bool,
     visible_rows: usize,
-    /// Frames left to redraw after the popup opens. The first frame lays the list
-    /// out from a viewport the window has not measured yet, and nothing after it
-    /// asks for another frame, so a list that came out short stayed short until
-    /// the pointer or the wheel moved. Two more frames cost nothing and fix it
-    /// without the user having to touch anything.
-    popup_redraws: u8,
-    /// Frames left to log what the list came out as, so a report of "only a few
-    /// rows" can be told apart from "the index lost rows", from a box that never
-    /// got its height, and from a window hanging off the screen.
-    popup_report_frames: u8,
-    /// Frames left to read the popup's pixels back from the window, to check that
-    /// what was laid out also reached the screen.
-    popup_pixels: u8,
     /// Frames left to mark the popup's client area as needing a full repaint, so
     /// CPUI copies its whole buffer to the window instead of only the rectangles
     /// this frame painted. A window starts out holding what the screen had where
@@ -442,6 +429,10 @@ pub struct Desktop {
     /// Whether this process has opened the popup before. The first one is the one
     /// that comes up partly drawn, so it is the only one nudged.
     popup_shown_before: bool,
+    /// Whether the next frame should log the list it laid out. One line per open,
+    /// so a report of "only a few rows" arrives with the numbers that tell it apart
+    /// from the index having lost rows.
+    popup_report_frame: bool,
     /// Which half of the popup the last keystroke belongs to. Clicking a row
     /// puts it in the list; typing puts it back in the search box.
     list_focused: bool,
@@ -581,10 +572,8 @@ impl Desktop {
             scroll_to_end: false,
             needs_refresh: false,
             visible_rows: 8,
-            popup_redraws: 0,
-            popup_report_frames: 0,
-            popup_pixels: 0,
             popup_full_frames: 0,
+            popup_report_frame: false,
             popup_nudge: 0,
             popup_nudge_restore: None,
             popup_shown_before: false,
@@ -718,10 +707,8 @@ impl Desktop {
         self.help_was_open = false;
         self.delete_was_open = false;
         self.popup_dialog_open = false;
-        self.popup_redraws = 2;
-        self.popup_report_frames = 2;
-        self.popup_pixels = 2;
-        self.popup_full_frames = 6;
+        self.popup_full_frames = 3;
+        self.popup_report_frame = true;
         self.popup_nudge = if self.popup_shown_before { 0 } else { 1 };
         self.popup_nudge_restore = None;
         self.popup_shown_before = true;

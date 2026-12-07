@@ -168,14 +168,6 @@ impl Desktop {
         let available = (height - chrome_height).max(0.0);
         let (list_height, visible_rows) = list_layout(self.items.len(), available, row_step);
         self.visible_rows = visible_rows;
-        // This frame laid the list out from a viewport the window had only just
-        // reported, and nothing after it would ask for another one. Redrawing the
-        // same content once or twice costs nothing on a popup and makes a frame
-        // that came out short right itself without a wheel or a mouse move.
-        if self.popup_redraws > 0 {
-            self.popup_redraws -= 1;
-            ui.request_repaint();
-        }
         let thumb = (row_step - gap * 2.0).min(52.0);
         let kind_width = (theme.font_size_sm * 5.0 + theme.spacing * 4.0).max(104.0);
         let time_width = kind_width;
@@ -810,95 +802,25 @@ impl Desktop {
             }
         }
 
-        // Two lines per open, from the frames that have a box: what the window
-        // measured, where it sits, what the list was given, and how many rows
-        // CPUI declared. A list that comes up showing only a few rows is either a
-        // box that never got its height, a row set that never got its rows, or a
-        // window hanging off the screen — and these numbers tell them apart.
-        if self.popup_report_frames > 0 {
+        // One line per open, from the frame that has the list's box: the box, the
+        // item count, the rows that fit and the rows CPUI handed over. That is what
+        // tells a short list apart from a list whose pixels never landed, so the next
+        // report of it does not have to start from nothing — and it costs one line
+        // and no calls into the system.
+        if self.popup_report_frame {
             if let Some(list) = list_response {
-                self.popup_report_frames -= 1;
+                self.popup_report_frame = false;
                 let boxed = list.rect();
-                let place = match ui.window_position() {
-                    Some((x, y)) => {
-                        let scale = ui.scale_factor() as f64;
-                        let area = crate::win::work_area_at(crate::win::POINT {
-                            x: (x as f64 * scale).round() as i32,
-                            y: (y as f64 * scale).round() as i32,
-                        });
-                        format!(
-                            "at {x},{y} of work area {},{}-{},{}",
-                            area.left, area.top, area.right, area.bottom
-                        )
-                    }
-                    None => "at an unknown position".to_string(),
-                };
                 let first = if declared_rows == 0 { 0 } else { declared_first };
-                let at_end = list_response.is_some_and(|list| ui.is_scrolled_to_end(&list));
                 log::info(&format!(
-                    "popup frame: window {width:.0}x{height:.0} at {:.2}x {place}; chrome \
-                     {chrome_height:.0}, list {list_height:.0} of {available:.0} = {visible_rows} \
-                     row(s) of {row_step:.0}, {} item(s), at_end {at_end}, {declared_rows} \
-                     declared row(s) {first}..={declared_last}, box {:.0},{:.0} {:.0}x{:.0}",
-                    ui.scale_factor(),
-                    self.items.len(),
+                    "popup list: {visible_rows} row(s) of {row_step:.0} in {:.0}x{:.0} at \
+                     {:.0},{:.0}, {} item(s), {declared_rows} declared row(s) {first}..={declared_last}",
+                    boxed.w,
+                    boxed.h,
                     boxed.x,
                     boxed.y,
-                    boxed.w,
-                    boxed.h
+                    self.items.len()
                 ));
-            }
-        }
-
-        // What reached the screen, checked against the colours the theme paints:
-        // every row carries its own background, so a band of the list that still
-        // reads as the window background has nothing of ours in it. Two reads, on
-        // the first frames whose window is visible.
-        if self.popup_pixels > 0 {
-            if let Some(boxed) = list_response
-                .map(|list| list.rect())
-                .filter(|rect| rect.h > 0.0)
-            {
-                let hwnd = crate::win::find_own_visible_window("ClipPlus");
-                if hwnd != 0 {
-                    let scale = ui.scale_factor() as f32;
-                    let pixel = |x: f32, y: f32| {
-                        crate::win::client_pixel(
-                            hwnd,
-                            (x * scale).round() as i32,
-                            (y * scale).round() as i32,
-                        )
-                    };
-                    // `GetPixel` is `0x00bbggrr`; the theme says what our rows are,
-                    // and anything else (an older frame, another window) is not ours.
-                    let ours = |color: Color| {
-                        let r = (color.r * 255.0).round() as u32;
-                        let g = (color.g * 255.0).round() as u32;
-                        let b = (color.b * 255.0).round() as u32;
-                        r | (g << 8) | (b << 16)
-                    };
-                    let (surface, muted) = (ours(theme.surface), ours(theme.muted));
-                    self.popup_pixels -= 1;
-                    let step = boxed.h / visible_rows.max(1) as f32;
-                    let mut bands = String::new();
-                    for band in 0..visible_rows.clamp(1, 8) {
-                        let y = boxed.y + step * (band as f32 + 0.5);
-                        let mut found = 0u8;
-                        for share in [0.02, 0.05, 0.5] {
-                            match pixel(boxed.x + boxed.w * share, y) {
-                                Some(pixel) if pixel == surface || pixel == muted => found += 1,
-                                _ => {}
-                            }
-                        }
-                        if band > 0 {
-                            bands.push(' ');
-                        }
-                        bands.push(char::from(b'0' + found));
-                    }
-                    log::info(&format!(
-                        "popup pixels: {bands} of 3 samples per row that are ours, top row first"
-                    ));
-                }
             }
         }
 
