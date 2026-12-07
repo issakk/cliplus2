@@ -408,6 +408,11 @@ pub struct Desktop {
     caret: usize,
     anchor: usize,
     scroll_to_caret: bool,
+    /// Open at the end instead of showing one row. A list that sticks to its end
+    /// already belongs there, and `scroll_to_end` needs no viewport to say so,
+    /// while `scroll_to_row` falls back to the window's height when the list has
+    /// not been laid out yet.
+    scroll_to_end: bool,
     needs_refresh: bool,
     visible_rows: usize,
     /// Frames left to redraw after the popup opens. The first frame lays the list
@@ -556,6 +561,7 @@ impl Desktop {
             caret: 0,
             anchor: 0,
             scroll_to_caret: false,
+            scroll_to_end: false,
             needs_refresh: false,
             visible_rows: 8,
             popup_redraws: 0,
@@ -693,6 +699,8 @@ impl Desktop {
         self.popup_redraws = 2;
         self.popup_report_frames = 2;
         self.refresh(true);
+        self.scroll_to_end = true;
+        self.scroll_to_caret = false;
 
         let current = crate::current_settings();
         self.popup_size = current

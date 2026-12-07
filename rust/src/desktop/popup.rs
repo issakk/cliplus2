@@ -763,7 +763,13 @@ impl Desktop {
         }
 
         if let Some(list) = list_response {
-            if self.scroll_to_caret && !self.items.is_empty() {
+            if self.scroll_to_end && !self.items.is_empty() {
+                // The list sticks to its end, so this is where it belongs; asking
+                // for the end needs no viewport, unlike asking for the last row.
+                ui.scroll_to_end(&list);
+                self.scroll_to_end = false;
+                self.scroll_to_caret = false;
+            } else if self.scroll_to_caret && !self.items.is_empty() {
                 ui.scroll_to_row(&list, self.caret.min(self.items.len() - 1));
                 self.scroll_to_caret = false;
             }
@@ -793,11 +799,12 @@ impl Desktop {
                     None => "at an unknown position".to_string(),
                 };
                 let first = if declared_rows == 0 { 0 } else { declared_first };
+                let at_end = list_response.is_some_and(|list| ui.is_scrolled_to_end(&list));
                 log::info(&format!(
                     "popup frame: window {width:.0}x{height:.0} at {:.2}x {place}; chrome \
                      {chrome_height:.0}, list {list_height:.0} of {available:.0} = {visible_rows} \
-                     row(s) of {row_step:.0}, {} item(s), {declared_rows} declared row(s) \
-                     {first}..={declared_last}, box {:.0},{:.0} {:.0}x{:.0}",
+                     row(s) of {row_step:.0}, {} item(s), at_end {at_end}, {declared_rows} \
+                     declared row(s) {first}..={declared_last}, box {:.0},{:.0} {:.0}x{:.0}",
                     ui.scale_factor(),
                     self.items.len(),
                     boxed.x,
@@ -1247,7 +1254,7 @@ mod tests {
         desktop.query.clear();
         desktop.seen_query.clear();
         desktop.needs_refresh = false;
-        desktop.scroll_to_caret = true;
+        desktop.scroll_to_end = true;
         desktop.tabs = vec![crate::store::MachineTab {
             id: None,
             label: "全部".to_string(),
