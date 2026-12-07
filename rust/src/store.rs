@@ -644,10 +644,18 @@ impl Store {
         });
 
         for (id, _) in ids {
+            // The name is the machine's own `name.txt`, so it travels with the
+            // sync folder and no machine ever writes another's. Read here rather
+            // than cached: the strip is rebuilt only when the index moves (or a
+            // name is saved), not on every keystroke.
+            let name = settings::read_machine_name(&self.settings.sync_root, &id);
             let label = if id == self.settings.machine_id {
-                "本机".to_string()
+                match name {
+                    Some(name) => format!("本机 · {name}"),
+                    None => "本机".to_string(),
+                }
             } else {
-                id.clone()
+                name.unwrap_or_else(|| id.clone())
             };
 
             tabs.push(MachineTab {
@@ -1007,21 +1015,28 @@ impl Store {
 
     // ----------------------------------------------------------------- retention
 
-    /// Deletes this machine's own clips older than `RetentionDays`.
+    /// Deletes this machine's own clips once they are past the retention their
+    /// kind gets (`Settings::retention_days_for`; 0 = keep forever).
     ///
     /// Deliberately confined to this machine's directory: single-writer-per-
     /// directory is what makes the folder conflict free, and it is worth more
     /// than reclaiming a retired machine's disk. Pinned clips are never eligible.
     pub fn prune_old(&self) {
-        let days = self.settings.retention_days;
-        if days == 0 {
+        let now = settings::now_ms();
+        let days = |kind: ClipKind| self.settings.retention_days_for(kind);
+
+        if days(ClipKind::Text) == 0 && days(ClipKind::Image) == 0 && days(ClipKind::Files) == 0 {
             return;
         }
 
-        let cutoff = settings::now_ms() - (days as i64) * 86_400_000;
+        let cutoff = |kind: ClipKind| {
+            let days = days(kind);
+            (days > 0).then(|| now - i64::from(days) * 86_400_000)
+        };
+
         let doomed = {
             let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
-            index.stale_clips(cutoff, &self.settings.machine_id)
+            index.stale_clips(&self.settings.machine_id, cutoff)
         };
 
         if doomed.is_empty() {
@@ -1032,8 +1047,11 @@ impl Store {
         self.forget_deleted(&removed);
 
         log::info(&format!(
-            "retention removed {} clip(s) older than {days} day(s)",
-            removed.len()
+            "retention removed {} clip(s) (text {}d, images {}d, files {}d)",
+            removed.len(),
+            days(ClipKind::Text),
+            days(ClipKind::Image),
+            days(ClipKind::Files)
         ));
     }
 
@@ -1249,7 +1267,7 @@ impl Store {
         removed.len()
     }
 
-    /// Groups the visible text clips by content hash and lists every copy except
+    /// Groups the visible clips by content hash and lists every copy except
     /// the one each group keeps: the newest, plus any pinned copy — a pin is a
     /// promise that this clip survives cleanup, and it does not get broken here.
     ///
@@ -1257,8 +1275,10 @@ impl Store {
     /// before sync could tell either one — and from a re-copy of a clip whose
     /// only copy sat in another instance's live month, which falls back to a row
     /// of this machine's own. Within one machine the capture path's hash set
-    /// keeps them rare. Text only, as asked of it: images have no
-    /// inline preview worth keeping and file lists dedupe badly by exact path.
+    /// keeps them rare. Text and images: both are hashed over the bytes they
+    /// carry, so an equal hash really is the same content. File lists are left
+    /// out — two lists that differ by one path are not the same clip, and a
+    /// cleanup that collapsed them would lose a path.
     pub fn scan_duplicates(&self) -> DupeScan {
         let visible = {
             let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
@@ -1268,7 +1288,7 @@ impl Store {
         // Index order is newest first, so the first copy seen is the one kept.
         let mut groups: HashMap<String, Vec<ClipItem>> = HashMap::new();
         for item in visible {
-            if item.kind == ClipKind::Text && !item.hash.is_empty() {
+            if matches!(item.kind, ClipKind::Text | ClipKind::Image) && !item.hash.is_empty() {
                 groups.entry(item.hash.clone()).or_default().push(item);
             }
         }
@@ -1659,6 +1679,12 @@ impl Store {
 
         if name == DB_NAME {
             self.refresh_db(path, true);
+        } else if name == settings::MACHINE_NAME_FILE {
+            // The name is not in the index, but the tab strip is built from it.
+            self.index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .touch();
         } else if name.ends_with(PIN_SUFFIX) {
             let stem = stem_of(path, PIN_SUFFIX);
             let exists = path.exists();
@@ -1690,6 +1716,11 @@ impl Store {
                 .remove(path);
 
             log::info(&format!("clip database removed: {}", path.display()));
+        } else if name == settings::MACHINE_NAME_FILE {
+            self.index
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .touch();
         } else if name.ends_with(PIN_SUFFIX) {
             let stem = stem_of(path, PIN_SUFFIX);
             self.index

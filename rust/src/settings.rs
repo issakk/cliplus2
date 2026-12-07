@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clip::ClipKind;
 use crate::log;
 use crate::win;
 
@@ -24,6 +25,10 @@ pub const MAX_UI_FONT_SIZE: u32 = 32;
 pub const DEFAULT_UI_FONT_WEIGHT: u32 = 400;
 pub const MIN_UI_FONT_WEIGHT: u32 = 100;
 pub const MAX_UI_FONT_WEIGHT: u32 = 900;
+
+/// Longest display name a machine can give itself. Tabs are measured by text
+/// and never wrap, so this is what keeps one machine from eating the strip.
+pub const MAX_MACHINE_NAME_CHARS: usize = 20;
 
 pub fn app_dir() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
@@ -131,6 +136,19 @@ pub struct Settings {
     #[serde(rename = "RetentionDays")]
     pub retention_days: u32,
 
+    /// Per-kind retention, in days: `None` follows `RetentionDays`, `Some(0)`
+    /// means "never", `Some(n)` means n days. Three optional keys rather than
+    /// three numbers so a settings file from an earlier build keeps working —
+    /// and so "keep text forever but drop images after a week" is expressible.
+    #[serde(rename = "RetentionDaysText")]
+    pub retention_days_text: Option<u32>,
+
+    #[serde(rename = "RetentionDaysImages")]
+    pub retention_days_images: Option<u32>,
+
+    #[serde(rename = "RetentionDaysFiles")]
+    pub retention_days_files: Option<u32>,
+
     #[serde(rename = "SyncRootOverride")]
     pub sync_root_override: Option<String>,
 
@@ -167,6 +185,9 @@ impl Default for Settings {
             capture_files: true,
             write_blobs: true,
             retention_days: 0,
+            retention_days_text: None,
+            retention_days_images: None,
+            retention_days_files: None,
             sync_root_override: None,
             app_dir: PathBuf::new(),
             sync_root: PathBuf::new(),
@@ -247,6 +268,70 @@ impl Settings {
     /// This machine's private sub-tree. Only this process ever writes here.
     pub fn history_root(&self) -> PathBuf {
         self.sync_root.join(&self.machine_id)
+    }
+
+    /// How long this kind of clip is kept, in days; 0 means "never delete".
+    pub fn retention_days_for(&self, kind: ClipKind) -> u32 {
+        match kind {
+            ClipKind::Text => self.retention_days_text,
+            ClipKind::Image => self.retention_days_images,
+            ClipKind::Files => self.retention_days_files,
+        }
+        .unwrap_or(self.retention_days)
+    }
+}
+
+/// The sidecar's file name, so the file watcher can tell a rename from a clip
+/// database change without knowing the path shape.
+pub const MACHINE_NAME_FILE: &str = "name.txt";
+
+/// `<sync root>/<machine id>/name.txt`: the name a machine gave itself.
+///
+/// A sidecar in the machine's own folder, for the same reason `.pin` is one:
+/// only the machine that owns the folder writes it, so the name travels with
+/// the sync folder without a second writer (or a conflict) ever existing.
+pub fn machine_name_path(sync_root: &Path, machine_id: &str) -> PathBuf {
+    sync_root.join(machine_id).join(MACHINE_NAME_FILE)
+}
+
+pub fn read_machine_name(sync_root: &Path, machine_id: &str) -> Option<String> {
+    fs::read_to_string(machine_name_path(sync_root, machine_id))
+        .ok()
+        .and_then(|text| sanitize_machine_name(&text))
+}
+
+/// Trims, drops control characters, and caps the length so one name cannot eat
+/// the instance strip. `None` for a name that is empty after that.
+pub fn sanitize_machine_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(MAX_MACHINE_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Writes (or removes, for an empty name) this machine's `name.txt`.
+///
+/// The parent is created because a name can be set before the first clip has
+/// ever landed, which is exactly when a fresh install wants to be identified.
+pub fn write_machine_name(sync_root: &Path, machine_id: &str, raw: &str) -> std::io::Result<()> {
+    let path = machine_name_path(sync_root, machine_id);
+
+    match sanitize_machine_name(raw) {
+        Some(name) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_atomic(&path, name.as_bytes())
+        }
+        None => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
     }
 }
 
@@ -552,6 +637,47 @@ mod tests {
         );
         assert_eq!(settings.hotkey, "Ctrl+F9");
         assert_eq!(settings.retention_days, 17);
+    }
+
+    /// The three per-kind keys override the shared one, and `Some(0)` is a real
+    /// value (“keep forever”) rather than “follow the shared value”. An older
+    /// settings file has neither key and keeps working through `RetentionDays`.
+    #[test]
+    fn per_kind_retention_falls_back_to_the_shared_value() {
+        let mut settings = Settings {
+            retention_days: 30,
+            ..Settings::default()
+        };
+        assert_eq!(settings.retention_days_for(ClipKind::Text), 30);
+        assert_eq!(settings.retention_days_for(ClipKind::Image), 30);
+
+        settings.retention_days_images = Some(7);
+        assert_eq!(settings.retention_days_for(ClipKind::Image), 7);
+        assert_eq!(settings.retention_days_for(ClipKind::Text), 30);
+
+        settings.retention_days_text = Some(0);
+        assert_eq!(settings.retention_days_for(ClipKind::Text), 0);
+
+        let old: Settings = serde_json::from_value(serde_json::json!({
+            "RetentionDays": 14
+        }))
+        .unwrap();
+        assert_eq!(old.retention_days_text, None);
+        assert_eq!(old.retention_days_for(ClipKind::Files), 14);
+    }
+
+    #[test]
+    fn machine_names_are_trimmed_bounded_and_never_empty() {
+        assert_eq!(sanitize_machine_name("  台式机  ").as_deref(), Some("台式机"));
+        assert_eq!(sanitize_machine_name("   "), None);
+        // Control characters would break the strip's single line of text.
+        assert_eq!(sanitize_machine_name("a\tb"), Some("ab".to_string()));
+
+        let long = "机".repeat(MAX_MACHINE_NAME_CHARS + 5);
+        assert_eq!(
+            sanitize_machine_name(&long).unwrap().chars().count(),
+            MAX_MACHINE_NAME_CHARS
+        );
     }
 
     /// The settings window writes what `text` produces and the save path reads

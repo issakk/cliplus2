@@ -20,6 +20,9 @@ serde_json = "1"
 sha2 = "0.10"
 png = "0.17"
 notify = "8"
+# 拼音搜索：把每条记录的前 512 字转成全拼与首字母两串，查询时当第二个
+# haystack。只启用 `plain`，带声调/多音字那些特性用不上，能少编一半的表。
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 # `bundled` compiles SQLite from source at build time, so the exe does not
 # depend on a sqlite3.dll the user would have to have.
 rusqlite = { version = "0.40", features = ["bundled"] }

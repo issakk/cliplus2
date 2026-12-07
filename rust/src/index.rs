@@ -7,6 +7,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use pinyin::ToPinyin;
+
 use crate::clip::{ClipKind, ClipRecord};
 use crate::win;
 
@@ -24,6 +26,9 @@ pub struct ClipItem {
     pub db_path: PathBuf,
     /// Full text, or the retained prefix when `has_blob` is set.
     pub text: String,
+    /// A second haystack for pinyin search: first letters, a newline, then the
+    /// full syllables. `None` when the clip has no Chinese character to convert.
+    pinyin: Option<Box<str>>,
     pub has_blob: bool,
     pub blob_path: PathBuf,
     pub pinned: bool,
@@ -80,6 +85,7 @@ impl ClipItem {
         };
 
         let preview = build_preview(kind, &text, has_blob);
+        let pinyin = pinyin_haystack(&text);
         let line = Meta::of(record, kind, has_blob, local_machine, now_year);
 
         ClipItem {
@@ -90,6 +96,7 @@ impl ClipItem {
             hash: record.hash.clone(),
             db_path,
             text,
+            pinyin,
             has_blob,
             blob_path,
             pinned,
@@ -176,6 +183,13 @@ impl Index {
     /// See the field: the popup compares it to know whether the tab strip moved.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Bumps the generation for a change the index does not hold: a machine's
+    /// `name.txt` decides the tab strip's labels, and the strip is rebuilt only
+    /// when this number moves. One rename, one extra rebuild.
+    pub fn touch(&mut self) {
+        self.generation += 1;
     }
 
 
@@ -529,12 +543,21 @@ impl Index {
         out
     }
 
-    /// Clips eligible for retention: this machine's own, old enough, not pinned.
-    pub fn stale_clips(&self, cutoff_ms: i64, local_machine: &str) -> Vec<ClipItem> {
+    /// Clips eligible for retention: this machine's own, not pinned, and older
+    /// than the cutoff their kind gets. `cutoff_ms` answers `None` for a kind
+    /// whose retention is off, so one walk applies the three policies without
+    /// three scans of the index.
+    pub fn stale_clips(
+        &self,
+        local_machine: &str,
+        cutoff_ms: impl Fn(ClipKind) -> Option<i64>,
+    ) -> Vec<ClipItem> {
         self.items
             .iter()
             .filter(|item| {
-                item.at < cutoff_ms && !item.pinned && item.machine == local_machine
+                !item.pinned
+                    && item.machine == local_machine
+                    && cutoff_ms(item.kind).is_some_and(|cutoff| item.at < cutoff)
             })
             .cloned()
             .collect()
@@ -744,6 +767,11 @@ fn matches_term(item: &ClipItem, field: Field, needle: &str, chips: &ChipFilter)
         // do not come through here, so the boxes never narrow a search.
         Field::Text => {
             hits(&item.text)
+                // The pinyin strand is ASCII by construction, so a term with
+                // any CJK in it can only match the text above; skipping the
+                // scan keeps a Chinese query from walking every pinyin haystack.
+                || (needle.is_ascii()
+                    && item.pinyin.as_deref().is_some_and(|pinyin| hits(pinyin)))
                 || (chips.in_app && hits(&item.app))
                 || (chips.in_title && hits(&item.title))
         }
@@ -880,6 +908,51 @@ fn hits_for(
     }
 
     (merge_ranges(preview), merge_ranges(meta))
+}
+
+/// How much of a clip is converted for pinyin search. The same window the text
+/// search covers, so a pinyin hit cannot surface a row whose content the search
+/// never read.
+const PINYIN_SEARCH_CHARS: usize = 512;
+
+/// The haystack a pinyin query reads: first letters, a newline, then the full
+/// syllables.
+///
+/// Letters and digits that are not Chinese stay as they are, so `bczg` finds
+/// `abc中国`; spaces and punctuation are dropped, so `hyjl` still finds
+/// `会议，记录`. A term can never contain a newline (the box is split on
+/// whitespace), so the initials half and the full-syllable half cannot be
+/// matched across. `None` when nothing was converted — an ASCII-only clip has
+/// no pinyin to look for, and a copy of it would only cost memory.
+fn pinyin_haystack(text: &str) -> Option<Box<str>> {
+    let mut initials = String::new();
+    let mut full = String::new();
+    let mut converted = false;
+
+    for ch in text.chars().take(PINYIN_SEARCH_CHARS) {
+        match ch.to_pinyin() {
+            Some(pinyin) => {
+                initials.push_str(pinyin.first_letter());
+                full.push_str(pinyin.plain());
+                converted = true;
+            }
+            None => {
+                if ch.is_ascii_alphanumeric() {
+                    let lower = ch.to_ascii_lowercase();
+                    initials.push(lower);
+                    full.push(lower);
+                }
+            }
+        }
+    }
+
+    if !converted {
+        return None;
+    }
+
+    initials.push('\n');
+    initials.push_str(&full);
+    Some(initials.into_boxed_str())
 }
 
 /// What one row shows above the meta line.
@@ -1154,6 +1227,32 @@ mod tests {
         // is named `12`, so the term is what the clip has to say — and clip c
         // says `12:30` half-width, which is not the same bytes.
         assert_eq!(hits("12：30"), Vec::<String>::new());
+    }
+
+    /// Pinyin is the second haystack a bare term reads: `hyjl` and the full
+    /// `huiyijilu` both find 「会议记录」, and punctuation between characters does
+    /// not break either. A pinyin hit lights nothing up — there is no byte range
+    /// in the Chinese text that corresponds to it — but the row is still found.
+    #[test]
+    fn pinyin_initials_and_full_syllables_find_chinese_text() {
+        let mut index = Index::default();
+        index.insert(sourced("a", "local", 2_000, "text", "会议，记录：明天", "", ""));
+        index.insert(sourced("b", "local", 1_000, "text", "plain ascii", "", ""));
+
+        let hits = |needle: &str| {
+            index
+                .query(None, Some(needle), &ChipFilter::default(), 10)
+                .into_iter()
+                .map(|summary| summary.stem)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(hits("hyjl"), vec!["a"]);
+        assert_eq!(hits("huiyijilu"), vec!["a"]);
+        // A term that is not in the content and not on the pinyin strand still
+        // finds nothing, and does not pull in the ASCII clip.
+        assert_eq!(hits("hyjlzzz"), Vec::<String>::new());
+        assert_eq!(hits("plain"), vec!["b"]);
     }
 
     /// What a row lights up is the match itself: a bare word on the content line, a

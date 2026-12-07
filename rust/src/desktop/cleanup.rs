@@ -11,7 +11,7 @@ use crate::store::{BinPreview, BinScope, DupeScan};
 const PAGE_OPTIONS: [(CleanupPage, &str); 3] = [
     (CleanupPage::Overview, "存储概览"),
     (CleanupPage::Bins, "大条目"),
-    (CleanupPage::Dupes, "重复文本"),
+    (CleanupPage::Dupes, "重复内容"),
 ];
 
 impl Desktop {
@@ -265,9 +265,9 @@ impl Desktop {
 
     fn cleanup_dupes_ui(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.heading("清理重复文本");
+        ui.heading("清理重复内容");
         ui.text(
-            "同一段文本存了多份时（两台机器都复制过最常见），每组保留最新一份，固定的副本也保留，其余删除。",
+            "同一段内容存了多份时（两台机器都复制过最常见；文本和图片都算，图片按字节相同），每组保留最新一份，固定的副本也保留，其余删除。",
         )
         .text_sm()
         .muted();
@@ -425,7 +425,7 @@ impl Desktop {
             };
 
             let mut text = format!(
-                "发现 {} 组重复文本，将删除 {} 条：每组保留最新一份",
+                "发现 {} 组重复内容，将删除 {} 条：每组保留最新一份",
                 scan.groups,
                 scan.doomed.len()
             );
@@ -478,10 +478,10 @@ impl Desktop {
                 let (deleted, tombstoned) = store.run_duplicate_cleanup(doomed);
                 let report = if tombstoned > 0 {
                     format!(
-                        "已删除 {deleted} 条重复文本，另以墓碑提交 {tombstoned} 条（别机当月，由所属机器执行）。"
+                        "已删除 {deleted} 条重复内容，另以墓碑提交 {tombstoned} 条（别机当月，由所属机器执行）。"
                     )
                 } else {
-                    format!("已删除 {deleted} 条重复文本。")
+                    format!("已删除 {deleted} 条重复内容。")
                 };
                 let _ = tx.send(Event::DupesDone(report));
                 wake(&waker);
@@ -517,8 +517,8 @@ mod tests {
         assert!(status_is_warning("写入 settings.json 失败"));
 
         assert!(!status_is_warning("没有可清理的 .bin 大条目。"));
-        assert!(!status_is_warning("没有发现重复文本。"));
+        assert!(!status_is_warning("没有发现重复内容。"));
         assert!(!status_is_warning("已取消，没有改动。"));
-        assert!(!status_is_warning("已删除 6 条重复文本。"));
+        assert!(!status_is_warning("已删除 6 条重复内容。"));
     }
 }

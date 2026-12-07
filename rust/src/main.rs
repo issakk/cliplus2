@@ -12,6 +12,7 @@ mod settings;
 mod store;
 mod thumb;
 mod tray;
+mod update;
 mod win;
 
 use std::sync::mpsc::channel;
@@ -99,6 +100,10 @@ fn main() {
     // Bound to a named variable on purpose: dropping the watcher silently stops
     // every filesystem event, and `let _ =` would drop it right here.
     let _watcher = store.start_watcher();
+
+    // Off the UI thread and after the tray exists: a release check must never
+    // delay startup, and its only effect is a log line plus a balloon.
+    update::start_background_check();
 
     // The platform thread owns the hotkey, the clipboard listener and the tray.
     // It reaches the UI through this queue. `Desktop::update` starts it on the

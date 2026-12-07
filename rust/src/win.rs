@@ -34,6 +34,8 @@ pub type HKEY = isize;
 pub type HMODULE = isize;
 /// `HWINEVENTHOOK`, the same handle shape as `HHOOK`.
 pub type HHOOK = isize;
+/// A WinHTTP session, connection, or request handle. Opaque; 0 is failure.
+pub type HINTERNET = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -143,6 +145,10 @@ pub const NIM_DELETE: u32 = 2;
 pub const NIF_MESSAGE: u32 = 0x0001;
 pub const NIF_ICON: u32 = 0x0002;
 pub const NIF_TIP: u32 = 0x0004;
+/// Asks `NIM_MODIFY` to show `szInfo` / `szInfoTitle` as a balloon.
+pub const NIF_INFO: u32 = 0x0010;
+/// The informational balloon: no warning or error icon.
+pub const NIIF_INFO: u32 = 0x0001;
 
 pub const WM_APP: u32 = 0x8000;
 
@@ -791,6 +797,79 @@ extern "system" {
         nShowCmd: i32,
     ) -> HINSTANCE;
     pub fn DragQueryFileW(hDrop: HANDLE, iFile: u32, lpszFile: *mut u16, cch: u32) -> u32;
+}
+
+// ----------------------------------------------------------------- winhttp.dll
+
+/// No proxy override: WinHTTP uses the machine's own configuration (which is
+/// what an ordinary browser does). The release check is one GET and TLS is done
+/// by schannel already inside Windows, so a client crate would add a second TLS
+/// stack to the exe for nothing.
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+/// Send the request over TLS. The port is `INTERNET_DEFAULT_HTTPS_PORT`.
+pub const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+/// Ask `WinHttpQueryHeaders` for the status code as a number, not a string.
+pub const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+pub const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+
+#[link(name = "winhttp")]
+extern "system" {
+    pub fn WinHttpOpen(
+        pszAgentW: PCWSTR,
+        dwAccessType: u32,
+        pszProxyW: PCWSTR,
+        pszProxyBypassW: PCWSTR,
+        dwFlags: u32,
+    ) -> HINTERNET;
+    pub fn WinHttpConnect(
+        hSession: HINTERNET,
+        pswzServerName: PCWSTR,
+        nServerPort: u16,
+        dwReserved: u32,
+    ) -> HINTERNET;
+    pub fn WinHttpOpenRequest(
+        hConnect: HINTERNET,
+        pwszVerb: PCWSTR,
+        pwszObjectName: PCWSTR,
+        pwszVersion: PCWSTR,
+        pwszReferrer: PCWSTR,
+        ppwszAcceptTypes: *const PCWSTR,
+        dwFlags: u32,
+    ) -> HINTERNET;
+    /// `dwHeadersLength` of `u32::MAX` is -1: the header string is NUL-terminated.
+    pub fn WinHttpSendRequest(
+        hRequest: HINTERNET,
+        lpszHeaders: PCWSTR,
+        dwHeadersLength: u32,
+        lpOptional: *const c_void,
+        dwOptionalLength: u32,
+        dwTotalLength: u32,
+        dwContext: usize,
+    ) -> i32;
+    pub fn WinHttpReceiveResponse(hRequest: HINTERNET, lpReserved: *mut c_void) -> i32;
+    pub fn WinHttpQueryHeaders(
+        hRequest: HINTERNET,
+        dwInfoLevel: u32,
+        pwszName: PCWSTR,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut u32,
+        lpdwIndex: *mut u32,
+    ) -> i32;
+    pub fn WinHttpReadData(
+        hRequest: HINTERNET,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: u32,
+        lpdwNumberOfBytesRead: *mut u32,
+    ) -> i32;
+    pub fn WinHttpSetTimeouts(
+        hInternet: HINTERNET,
+        nResolveTimeout: i32,
+        nConnectTimeout: i32,
+        nSendTimeout: i32,
+        nReceiveTimeout: i32,
+    ) -> i32;
+    pub fn WinHttpCloseHandle(hInternet: HINTERNET) -> i32;
 }
 
 // ------------------------------------------------------------------- gdi32.dll

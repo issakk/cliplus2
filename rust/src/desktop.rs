@@ -62,6 +62,7 @@ const LOADING_HINT: &str = "正在加载完整内容 …";
 /// The search syntax, available without leaving the popup.
 const HELP_TEXT: &str = "\
 默认只搜记录内容（前 512 字），空格分开的每个词都要命中，顺序和距离随便。
+中文可以输拼音：hyjl 或 huiyijilu 都能找到「会议记录」（首字母和全拼都认）。
 
 搜索框上方的筛选栏：
   应用 / 标题       点亮后，输入的词也会去搜来源程序（exe 名）和复制那一刻的窗口标题；
@@ -298,7 +299,10 @@ pub(super) struct EditState {
 pub(super) struct SettingsDraft {
     hotkey: String,
     sync_root: String,
-    retention_days: u32,
+    machine_name: String,
+    retention_text: u32,
+    retention_images: u32,
+    retention_files: u32,
     max_blob_mb: u32,
     inline_limit: u32,
     rescan: u32,
@@ -905,7 +909,11 @@ impl Desktop {
         self.settings = SettingsDraft {
             hotkey: current.hotkey.clone(),
             sync_root: current.sync_root_override.clone().unwrap_or_default(),
-            retention_days: current.retention_days,
+            machine_name: settings::read_machine_name(&current.sync_root, &current.machine_id)
+                .unwrap_or_default(),
+            retention_text: current.retention_days_for(crate::clip::ClipKind::Text),
+            retention_images: current.retention_days_for(crate::clip::ClipKind::Image),
+            retention_files: current.retention_days_for(crate::clip::ClipKind::Files),
             max_blob_mb: (current.max_blob_bytes / (1024 * 1024)) as u32,
             inline_limit: current.inline_text_limit as u32,
             rescan: current.rescan_seconds as u32,
@@ -1245,7 +1253,7 @@ impl Desktop {
                 }
                 if scan.doomed.is_empty() {
                     self.cleanup.in_flight = false;
-                    self.cleanup.status = "没有发现重复文本。".to_string();
+                    self.cleanup.status = "没有发现重复内容。".to_string();
                 } else {
                     self.cleanup.dupes_pending = Some(scan);
                     self.cleanup.open_dupes = true;

@@ -10,6 +10,7 @@ use crate::autostart;
 use crate::log;
 use crate::platform::{self, PlatformEvent};
 use crate::settings::Settings;
+use crate::update;
 use crate::win::{self, HWND, LPARAM};
 
 const ICON_ID: u32 = 1;
@@ -24,6 +25,7 @@ const CMD_AUTOSTART: i32 = 3;
 const CMD_QUIT: i32 = 4;
 const CMD_OPEN_SETTINGS_FILE: i32 = 5;
 const CMD_RESTART: i32 = 6;
+const CMD_UPDATE: i32 = 7;
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 static SYNC_ROOT: OnceLock<String> = OnceLock::new();
@@ -102,6 +104,19 @@ fn show_menu() {
             return;
         }
 
+        // Only present once a check has found one. The item is where the tray
+        // already keeps the things that act on the whole app, and it is visible
+        // evidence of the balloon that may have been missed.
+        if let Some(version) = update::available_version() {
+            append(
+                menu,
+                win::MF_STRING,
+                CMD_UPDATE,
+                &format!("新版本 {version} — 打开下载页"),
+            );
+            append(menu, win::MF_SEPARATOR, 0, "");
+        }
+
         append(menu, win::MF_STRING, CMD_OPEN_FOLDER, "打开同步目录");
         append(menu, win::MF_STRING, CMD_SETTINGS, "设置…");
         append(menu, win::MF_STRING, CMD_OPEN_SETTINGS_FILE, "打开设置文件");
@@ -156,6 +171,7 @@ fn append(menu: win::HMENU, flags: u32, id: i32, label: &str) {
 fn handle_command(command: i32) {
     // 0 means the menu was dismissed without a choice.
     match command {
+        CMD_UPDATE => open(Some(update::release_page())),
         CMD_OPEN_FOLDER => open(SYNC_ROOT.get().map(String::as_str)),
         // 走平台事件而不是直接碰窗口:对话框归主线程所有。
         CMD_SETTINGS => platform::emit(PlatformEvent::TraySettings),
@@ -204,6 +220,37 @@ fn restart() {
             "restart failed to start {}: {err}",
             exe.display()
         )),
+    }
+}
+
+/// Pops the balloon that says a newer release exists. Called from the update
+/// thread; `Shell_NotifyIconW` is safe from any thread, and the guard is the icon
+/// only exists once `add` has run.
+pub fn notify_new_version(version: &str) {
+    let hwnd = OWNER.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+
+    let mut data: win::NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cb_size = std::mem::size_of::<win::NOTIFYICONDATAW>() as u32;
+    data.hwnd = hwnd;
+    data.id = ICON_ID;
+    data.flags = win::NIF_INFO;
+    data.info_flags = win::NIIF_INFO;
+    // Balloon timeout, milliseconds. The shell may cap it.
+    data.timeout_or_version = 10_000;
+
+    let title = win::wide("ClipPlus 有新版本");
+    let copied_title = title.len().min(win::INFO_TITLE_CHARS - 1);
+    data.info_title[..copied_title].copy_from_slice(&title[..copied_title]);
+
+    let text = win::wide(&format!("{version} 已发布。点托盘菜单可以打开下载页。"));
+    let copied_text = text.len().min(win::INFO_CHARS - 1);
+    data.info[..copied_text].copy_from_slice(&text[..copied_text]);
+
+    unsafe {
+        win::Shell_NotifyIconW(win::NIM_MODIFY, &mut data);
     }
 }
 

@@ -259,6 +259,12 @@ impl Desktop {
                                 });
                         }
                     });
+                ui.field("机器名称")
+                    .description("显示在每台机器的 tab 上，随同步目录传播；留空 = 机器 id")
+                    .children(|ui| {
+                        ui.text_input(&mut self.settings.machine_name)
+                            .placeholder("例如 台式机");
+                    });
                 ui.field("同步目录")
                     .description("留空 = 自动查找；更改后需重启")
                     .children(|ui| {
@@ -288,10 +294,20 @@ impl Desktop {
         ui.separator();
         ui.heading("存储策略");
         ui.grid(theme.font_size * 14.0).gap(gap).children(|ui| {
-            ui.field("保留天数")
+            ui.field("保留 · 文本")
                 .description("天；0 = 不清理")
                 .children(|ui| {
-                    ui.number_input(&mut self.settings.retention_days, 0..=36500);
+                    ui.number_input(&mut self.settings.retention_text, 0..=36500);
+                });
+            ui.field("保留 · 图片")
+                .description("天；0 = 不清理")
+                .children(|ui| {
+                    ui.number_input(&mut self.settings.retention_images, 0..=36500);
+                });
+            ui.field("保留 · 文件")
+                .description("天；0 = 不清理")
+                .children(|ui| {
+                    ui.number_input(&mut self.settings.retention_files, 0..=36500);
                 });
             ui.field("单条上限").description("MB").children(|ui| {
                 ui.number_input(&mut self.settings.max_blob_mb, 1..=10240);
@@ -544,7 +560,9 @@ impl Desktop {
                 Some(value.to_string())
             }
         };
-        updated.retention_days = self.settings.retention_days;
+        updated.retention_days_text = Some(self.settings.retention_text);
+        updated.retention_days_images = Some(self.settings.retention_images);
+        updated.retention_days_files = Some(self.settings.retention_files);
         updated.max_blob_bytes = self.settings.max_blob_mb as u64 * 1024 * 1024;
         updated.inline_text_limit = self.settings.inline_limit as usize;
         updated.rescan_seconds = self.settings.rescan as u64;
@@ -562,6 +580,18 @@ impl Desktop {
         updated.capture_images = self.settings.capture_images;
         updated.capture_files = self.settings.capture_files;
         updated.write_blobs = self.settings.write_blobs;
+
+        if let Err(err) = settings::write_machine_name(
+            &updated.sync_root,
+            &updated.machine_id,
+            &self.settings.machine_name,
+        ) {
+            self.settings_page = SettingsPage::General;
+            self.settings.error = Some(format!("写入机器名称失败：{err}"));
+            return;
+        }
+        // The instance strip is what shows the name; the next refresh rebuilds it.
+        self.tabs_generation = None;
 
         if let Err(err) = updated.save() {
             self.settings.error = Some(format!("写入 settings.json 失败：{err}"));
