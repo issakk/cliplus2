@@ -172,6 +172,9 @@ pub enum Event {
     /// The hotkey's keys are finally up; the number is the popup epoch that
     /// asked, so a stale wait cannot close a later summon.
     KeyReleased(usize),
+    /// The history finished reaching the index, which the boot worker built after
+    /// the tray was already up.
+    Indexed,
 }
 
 pub(super) struct ThumbResult {
@@ -406,6 +409,11 @@ pub struct Desktop {
     seen_query: String,
     items: Vec<ClipSummary>,
     tabs: Vec<MachineTab>,
+    /// The index generation `tabs` was built from. The strip is rebuilt only when
+    /// the index moved, not on every keystroke.
+    tabs_generation: Option<u64>,
+    /// Whether the boot worker was already sent to read the history.
+    index_started: bool,
     tab: Option<String>,
     chips: Chips,
     selected: BTreeSet<usize>,
@@ -567,6 +575,8 @@ impl Desktop {
             seen_query: String::new(),
             items: Vec::new(),
             tabs: Vec::new(),
+            tabs_generation: None,
+            index_started: false,
             tab: None,
             chips: Chips::default(),
             selected: BTreeSet::new(),
@@ -642,6 +652,41 @@ impl Desktop {
                 }
             }
         }));
+    }
+
+    /// Reads the history on a worker, so the tray does not wait for it.
+    ///
+    /// `Store::new_pending` starts empty on purpose: the first frame would
+    /// otherwise be behind a walk of every database in the sync folder. The writer
+    /// waits for `mark_ready`, so a clip copied in the first moments is queued
+    /// rather than stored without the hash set that stops a re-copy from being
+    /// stored twice.
+    fn start_indexing(&mut self) {
+        if self.index_started {
+            return;
+        }
+        self.index_started = true;
+
+        let store = Arc::clone(&self.store);
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+        let spawned = std::thread::Builder::new()
+            .name("clipplus-index".into())
+            .spawn(move || {
+                store.rescan();
+                store.mark_ready();
+                let _ = tx.send(Event::Indexed);
+                wake(&waker);
+            });
+
+        if let Err(err) = spawned {
+            // An empty index is bad; a writer that waits forever for one is worse.
+            log::error(&format!(
+                "index worker could not be spawned: {err}; keeping the empty index"
+            ));
+            self.store.mark_ready();
+            self.needs_refresh = true;
+        }
     }
 
     // ------------------------------------------------------------ window setup
@@ -947,7 +992,12 @@ impl Desktop {
     // --------------------------------------------------------------- data load
 
     fn refresh(&mut self, reset_selection: bool) {
-        self.tabs = self.store.machines();
+        // The strip only moves when the index does. Asking for it on every keystroke
+        // meant a walk of the whole history beside the query the same keystroke ran.
+        if let Some((generation, tabs)) = self.store.machines_since(self.tabs_generation) {
+            self.tabs = tabs;
+            self.tabs_generation = Some(generation);
+        }
         if !self.tabs.iter().any(|tab| tab.id == self.tab) {
             self.tab = None;
         }
@@ -1129,6 +1179,16 @@ impl Desktop {
             Event::KeyReleased(epoch) => {
                 if self.popup_open && epoch == self.popup_epoch {
                     self.close_popup(app);
+                }
+            }
+            Event::Indexed => {
+                // The history reached the index after the tray was up. A popup that
+                // was opened in the meantime had nothing to list; it takes the rows
+                // now rather than on the next keystroke.
+                log::info("index ready; refreshing the list");
+                self.needs_refresh = true;
+                if self.popup_open {
+                    self.refresh(true);
                 }
             }
             Event::Thumb(result) => self.finish_thumb(result),
@@ -1481,6 +1541,7 @@ impl App for Desktop {
     fn update(&mut self, app: &mut AppControl<'_>) {
         *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(app.waker());
         self.start_platform();
+        self.start_indexing();
 
         while let Ok(event) = self.events.try_recv() {
             self.handle_event(event, app);

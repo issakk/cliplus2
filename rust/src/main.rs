@@ -70,10 +70,12 @@ fn main() {
     // asking the process for dark menus is what the old build got from this too.
     win::allow_dark_mode();
 
-    // Only now that we know we are the single running instance: building the
-    // store walks the whole history folder, which would be wasted work for a
-    // second launch that is about to exit.
-    let store = Arc::new(store::Store::new(settings));
+    // Only now that we know we are the single running instance. The index is left
+    // to a worker (`Desktop::start_indexing`), so the tray is on screen while the
+    // history folder is still being read; the writer waits for it, so a capture in
+    // that window cannot be stored twice. A second launch that is about to exit
+    // never gets that far.
+    let store = Arc::new(store::Store::new_pending(settings));
     let _ = STORE.set(Arc::clone(&store));
 
     // Hashing and disk I/O never touch the window thread. The handle is kept so

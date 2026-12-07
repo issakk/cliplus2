@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 // `watch` lives on the Watcher trait, not on the concrete watcher type.
 use notify::Watcher as _;
@@ -86,6 +86,11 @@ const BUSY_TIMEOUT_MS: u64 = 3_000;
 /// Captures allowed to wait for the writer. Bigger than any real burst of copies
 /// and small enough that a stuck writer cannot fill memory with images.
 const QUEUE_MAX: usize = 32;
+
+/// A query that takes longer than this gets a line in the log. The popup asks
+/// once per keystroke, so only the slow ones are worth a line — and without a
+/// number in the log, "it feels slow" cannot be answered.
+const SLOW_QUERY_MS: u128 = 5;
 
 /// One tab of the instance strip: which machine's clips the list shows, and
 /// what to call it. `id` is `None` for the tab that shows everything.
@@ -233,19 +238,44 @@ pub struct Store {
     unreadable: Mutex<HashMap<PathBuf, String>>,
     /// When the folder was last walked end to end (0 = never).
     last_scan: AtomicI64,
+    /// Whether the index has been built. The writer waits for it, so a capture
+    /// taken while the history is still being read cannot be stored twice.
+    ready: Mutex<bool>,
+    ready_signal: Condvar,
+    /// Serializes full walks: the boot worker builds the index while the
+    /// periodic rescan can come due.
+    scan_lock: Mutex<()>,
     /// This machine's own folder, lowercased and with a trailing separator.
     own_root: String,
 }
 
 impl Store {
+    /// A store whose index is already built.
+    ///
+    /// Synchronous, deliberately: the index it builds is what stops a restart
+    /// from re-writing clips that are already stored. The running app uses
+    /// `new_pending` instead, which puts the tray on screen first and hands the
+    /// reading to a worker.
     pub fn new(settings: Settings) -> Store {
+        let store = Store::new_pending(settings);
+        store.rescan();
+        store.mark_ready();
+        store
+    }
+
+    /// An empty store, with the index still to be built.
+    ///
+    /// Everything that reads the index answers from what is loaded, so the
+    /// windows can come up before the history has been read. `mark_ready` is
+    /// what lets the writer start, and captures wait in the queue until then.
+    pub fn new_pending(settings: Settings) -> Store {
         let own_root = format!(
             "{}{}",
             settings.history_root().to_string_lossy().to_lowercase(),
             std::path::MAIN_SEPARATOR
         );
 
-        let store = Store {
+        Store {
             settings,
             index: Mutex::new(Index::default()),
             queue: Mutex::new(Vec::new()),
@@ -255,13 +285,45 @@ impl Store {
             loaded: Mutex::new(HashMap::new()),
             unreadable: Mutex::new(HashMap::new()),
             last_scan: AtomicI64::new(0),
+            ready: Mutex::new(false),
+            ready_signal: Condvar::new(),
+            scan_lock: Mutex::new(()),
             own_root,
-        };
+        }
+    }
 
-        // Synchronous, deliberately: the index it builds is what stops a
-        // restart from re-writing clips that are already stored.
-        store.rescan();
-        store
+    /// The index is built. Nothing reads the index as if it were complete, so this
+    /// only unblocks the writer — see `wait_ready`.
+    pub fn mark_ready(&self) {
+        let mut ready = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+        if !*ready {
+            *ready = true;
+            self.ready_signal.notify_all();
+        }
+    }
+
+    /// Holds the capture path until the index says what is already stored.
+    ///
+    /// Bounded: a build that failed must not strand the writer forever. The worst
+    /// case then is a re-copied clip stored a second time, which the duplicate
+    /// cleanup already knows how to take out.
+    fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut ready = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+
+        while !*ready {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                log::warn("index still not ready after 60s; the writer goes ahead without it");
+                return;
+            }
+
+            let (guard, _) = self
+                .ready_signal
+                .wait_timeout(ready, left)
+                .unwrap_or_else(|p| p.into_inner());
+            ready = guard;
+        }
     }
 
     // ------------------------------------------------------------------ capture
@@ -314,6 +376,10 @@ impl Store {
     }
 
     pub fn run_writer(&self) {
+        // Nothing is written before the index answers "already stored": the hash
+        // set is what turns a re-copy into a re-date instead of a second row.
+        self.wait_ready();
+
         // Runs until `shutdown` asks it to stop. It finishes what it has already
         // taken before it leaves, so the queue only ever holds work no thread is
         // in the middle of, and `shutdown` writes exactly that remainder.
@@ -341,6 +407,9 @@ impl Store {
     /// thread on the capture path and it never ends, so the queue's contents die
     /// with the process. The loss window was one `persist` — seconds, for an image.
     pub fn shutdown(&self) {
+        // Before the writer is joined: it may still be waiting for an index that
+        // never finished, and a quit must not hang on that.
+        self.mark_ready();
         self.stopping.store(true, Ordering::SeqCst);
         self.signal.notify_all();
 
@@ -522,24 +591,52 @@ impl Store {
         chips: &ChipFilter,
         limit: usize,
     ) -> Vec<ClipSummary> {
+        let started = Instant::now();
         let needle = filter.trim().to_ascii_lowercase();
         let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
 
-        if needle.is_empty() {
+        let rows = if needle.is_empty() {
             index.query(machine, None, chips, limit)
         } else {
             index.query(machine, Some(&needle), chips, limit)
+        };
+
+        // This runs on the window thread once per keystroke, so only the slow ones
+        // are worth a line. The elapsed includes waiting for the lock, which is part
+        // of what a keystroke waits for.
+        let elapsed = started.elapsed();
+        if elapsed.as_millis() >= SLOW_QUERY_MS {
+            log::info(&format!(
+                "query '{needle}' -> {} row(s) in {}ms",
+                rows.len(),
+                elapsed.as_millis()
+            ));
         }
+
+        rows
     }
 
     /// The instance strip: everything, then this machine, then the others in the
     /// order they last captured something.
-    pub fn machines(&self) -> Vec<MachineTab> {
-        let ids = {
+    ///
+    /// Answers `None` when the index has not moved since `seen`, so the popup can
+    /// keep the strip it has. The strip only changes when a clip arrives, a
+    /// database is loaded, or a pin or tombstone lands, and rebuilding it walked
+    /// the whole index — a second pass beside the query the same keystroke ran.
+    pub fn machines_since(&self, seen: Option<u64>) -> Option<(u64, Vec<MachineTab>)> {
+        let (generation, ids) = {
             let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
-            index.machines()
+            let generation = index.generation();
+            if seen == Some(generation) {
+                return None;
+            }
+            (generation, index.machines())
         };
 
+        Some((generation, self.tabs_of(ids)))
+    }
+
+    fn tabs_of(&self, ids: Vec<(String, i64)>) -> Vec<MachineTab> {
         let mut tabs = Vec::with_capacity(ids.len() + 1);
         tabs.push(MachineTab {
             id: None,
@@ -607,6 +704,11 @@ impl Store {
     /// not changed costs a `stat`. Databases the walk no longer sees leave the
     /// index — the backstop for a removal the watcher missed.
     pub fn rescan(&self) {
+        // Two walks at once — the boot worker and the periodic one — would each
+        // re-read the same databases, and each could take out what the other just
+        // put in, so they queue up here instead.
+        let _scanning = self.scan_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let started = Instant::now();
         let root = self.settings.sync_root.clone();
 
         // An unreadable root is not an empty one: a signed-out sync client or
@@ -657,7 +759,9 @@ impl Store {
             .retain(|path, _| live.contains(path));
         self.last_scan.store(crate::settings::now_ms(), Ordering::SeqCst);
         log::info(&format!(
-            "rescan: {clips} clip(s) indexed, {pinned_count} pinned, {hidden_count} hidden, {dropped} dropped"
+            "rescan: {clips} clip(s) indexed, {pinned_count} pinned, {hidden_count} hidden, \
+             {dropped} dropped in {}ms",
+            started.elapsed().as_millis()
         ));
     }
 
@@ -724,6 +828,11 @@ impl Store {
             .map_err(|err| err.to_string())?;
 
         let folder = path.parent().unwrap_or(Path::new(""));
+        // The markers are read once for the folder: a month is thousands of rows, and
+        // the per-row `exists()` this replaces was a syscall per row — on a synced
+        // folder, potentially a network one. A folder that cannot be listed falls
+        // back to asking about each row, which is what this did before.
+        let pins = pins_in(folder);
         let mut items = Vec::new();
 
         // Once for the whole database rather than once per row: every row's
@@ -731,7 +840,10 @@ impl Store {
         let now_year = crate::settings::current_year();
         for row in rows {
             let row = row.map_err(|err| err.to_string())?;
-            let pinned = folder.join(format!("{}{PIN_SUFFIX}", row.stem)).exists();
+            let pinned = match &pins {
+                Some(pins) => pins.contains(&row.stem),
+                None => folder.join(format!("{}{PIN_SUFFIX}", row.stem)).exists(),
+            };
 
             let record = ClipRecord {
                 id: row.stem.clone(),
@@ -789,6 +901,8 @@ impl Store {
             }
         }
 
+        let started = Instant::now();
+
         match self.load_db(path) {
             Ok(count) => {
                 self.loaded
@@ -797,7 +911,11 @@ impl Store {
                     .insert(path.to_path_buf(), stamp);
                 self.remember_read(path, None);
 
-                log::info(&format!("{}: {count} clip(s)", path.display()));
+                log::info(&format!(
+                    "{}: {count} clip(s) in {}ms",
+                    path.display(),
+                    started.elapsed().as_millis()
+                ));
             }
             Err(err) => {
                 self.remember_read(path, Some(&err));
@@ -2047,6 +2165,27 @@ fn hash_of(kind: ClipKind, body: &[u8]) -> String {
     out
 }
 
+/// The `.pin` stems in one folder, read in a single pass. `None` when the folder
+/// cannot be listed, so the caller can fall back to asking about each row.
+fn pins_in(folder: &Path) -> Option<HashSet<String>> {
+    let entries = fs::read_dir(folder).ok()?;
+    let mut pins = HashSet::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(PIN_SUFFIX) {
+            if !stem.is_empty() {
+                pins.insert(stem.to_string());
+            }
+        }
+    }
+
+    Some(pins)
+}
+
 fn stem_of(path: &Path, suffix: &str) -> String {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     match name.strip_suffix(suffix) {
@@ -3016,6 +3155,88 @@ mod tests {
         store.edit_text("e1", "clip e1").unwrap();
         assert_eq!(stamp_of(&db), before, "the database file must be untouched");
         assert_eq!(read_all(&db)[0].hash, hash_of(ClipKind::Text, b"clip e1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pin markers are read once for a folder instead of once per row, and the
+    /// tab strip only moves when the index does: both sit on the boot path, which
+    /// is what the popup asks after a rescan.
+    #[test]
+    fn a_folder_is_read_once_for_its_pins_and_the_strip_only_moves_with_the_index() {
+        let now = settings::now_ms();
+        let (store, dir) = cleanup_store("pin-scan");
+
+        let pinned = plant(
+            &dir,
+            "mach1",
+            &clip_row("p1", now - DAY, "mach1", "text", "h1", None),
+        );
+        plant(
+            &dir,
+            "mach1",
+            &clip_row("p2", now - 2 * DAY, "mach1", "text", "h2", None),
+        );
+        fs::write(pinned.with_file_name("p1.pin"), []).unwrap();
+
+        store.rescan();
+
+        let rows = store.query(None, "", &ChipFilter::default(), 10);
+        let pinned_row = rows
+            .iter()
+            .find(|row| row.stem == "p1")
+            .expect("the pinned row");
+        assert!(
+            pinned_row.pinned,
+            "the .pin beside the database must reach its row"
+        );
+        let plain = rows.iter().find(|row| row.stem == "p2").expect("the plain row");
+        assert!(!plain.pinned);
+
+        // The strip is rebuilt once, then left alone while nothing changes.
+        let (generation, tabs) = store.machines_since(None).expect("a first answer");
+        assert_eq!(tabs.len(), 2, "全部 + 本机");
+        assert!(store.machines_since(Some(generation)).is_none());
+
+        // Another instance's history moves it again.
+        plant(
+            &dir,
+            "mach2",
+            &clip_row("p3", now - 3 * DAY, "mach2", "text", "h3", None),
+        );
+        store.rescan();
+        let (next, tabs) = store.machines_since(Some(generation)).expect("a new answer");
+        assert_ne!(next, generation);
+        assert_eq!(tabs.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The app builds its index on a worker so the tray does not wait for it. What
+    /// that has to keep: the constructor reads nothing, and the rows land once the
+    /// walk has run.
+    #[test]
+    fn a_pending_store_reads_nothing_until_the_worker_walks() {
+        let dir = scratch("pending-index");
+        let mut config = Settings::default();
+        config.sync_root = dir.join("sync");
+        config.machine_id = "mach1".to_string();
+
+        plant(
+            &dir,
+            "mach1",
+            &clip_row("s1", settings::now_ms() - DAY, "mach1", "text", "h1", None),
+        );
+
+        let store = Store::new_pending(config);
+        assert!(
+            store.query(None, "", &ChipFilter::default(), 10).is_empty(),
+            "the constructor must not read the history"
+        );
+
+        store.rescan();
+        store.mark_ready();
+        assert_eq!(store.query(None, "", &ChipFilter::default(), 10).len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

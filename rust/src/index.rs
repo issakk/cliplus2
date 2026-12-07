@@ -159,11 +159,23 @@ pub struct Index {
     /// changes: a flag would come back false and the clip would reappear, whereas a
     /// read consults this set and `forget_db` never touches it.
     hidden: HashSet<String>,
+    /// Bumped by every change a reader could see.
+    ///
+    /// The popup rebuilds its tab strip only when this moved: the strip cannot
+    /// change unless a clip arrived, a database was loaded, or a pin or tombstone
+    /// landed, and walking the whole index for it on every keystroke was a second
+    /// pass beside the query itself.
+    generation: u64,
 }
 
 impl Index {
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    /// See the field: the popup compares it to know whether the tab strip moved.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
 
@@ -204,6 +216,7 @@ impl Index {
             .items
             .partition_point(|existing| existing.at > item.at);
         self.items.insert(position, item);
+        self.generation += 1;
         true
     }
 
@@ -232,6 +245,8 @@ impl Index {
         if batch.is_empty() {
             return;
         }
+
+        self.generation += 1;
 
         // Descending by time, and reversed first so that two clips captured in the
         // same millisecond keep the order they were captured in: a stable sort of the
@@ -272,6 +287,7 @@ impl Index {
     /// of the whole index per stem is quadratic.
     pub fn forget_many(&mut self, stems: &HashSet<String>) {
         let mut dropped: HashSet<String> = HashSet::new();
+        let mut removed = 0usize;
 
         self.items.retain(|item| {
             if !stems.contains(&item.stem) {
@@ -281,6 +297,7 @@ impl Index {
             if !item.hash.is_empty() {
                 dropped.insert(item.hash.clone());
             }
+            removed += 1;
             false
         });
 
@@ -289,6 +306,10 @@ impl Index {
         }
 
         self.forget_hashes(&dropped);
+
+        if removed > 0 {
+            self.generation += 1;
+        }
     }
 
     /// Takes a batch of hashes out of the set, except the ones another *visible* clip
@@ -354,6 +375,11 @@ impl Index {
         let count = total - kept.len();
         self.items = kept;
         self.forget_hashes(&dropped);
+
+        if count > 0 {
+            self.generation += 1;
+        }
+
         count
     }
 
@@ -373,6 +399,7 @@ impl Index {
         let existing = std::mem::take(&mut self.items);
         let mut kept = Vec::with_capacity(existing.len());
         let mut dropped: HashSet<String> = HashSet::new();
+        let mut removed = 0usize;
 
         for item in existing {
             if item.db_path == db_path {
@@ -380,6 +407,7 @@ impl Index {
                 if !item.hash.is_empty() {
                     dropped.insert(item.hash);
                 }
+                removed += 1;
             } else {
                 kept.push(item);
             }
@@ -387,12 +415,19 @@ impl Index {
 
         self.items = kept;
         self.forget_hashes(&dropped);
+
+        if removed > 0 {
+            self.generation += 1;
+        }
     }
 
     pub fn set_pinned(&mut self, stem: &str, pinned: bool) -> bool {
         match self.items.iter_mut().find(|item| item.stem == stem) {
             Some(item) => {
-                item.pinned = pinned;
+                if item.pinned != pinned {
+                    item.pinned = pinned;
+                    self.generation += 1;
+                }
                 true
             }
             None => false,
@@ -401,8 +436,18 @@ impl Index {
 
     /// Re-applies the authoritative pin set gathered by a full folder walk.
     pub fn apply_pin_state(&mut self, pinned: &HashSet<String>) {
+        let mut changed = false;
+
         for item in &mut self.items {
-            item.pinned = pinned.contains(&item.stem);
+            let next = pinned.contains(&item.stem);
+            if item.pinned != next {
+                item.pinned = next;
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.generation += 1;
         }
     }
 
@@ -418,6 +463,7 @@ impl Index {
 
         self.hidden = hidden.clone();
         self.rebuild_hashes();
+        self.generation += 1;
     }
 
     /// Hides a batch the user just deleted. Additive, unlike the walk's replace: the
@@ -425,6 +471,7 @@ impl Index {
     pub fn hide_many(&mut self, stems: &HashSet<String>) {
         self.hidden.extend(stems.iter().cloned());
         self.rebuild_hashes();
+        self.generation += 1;
     }
 
     /// One marker appeared or went away: the single-row version of the two above, for
@@ -440,6 +487,7 @@ impl Index {
 
         if changed {
             self.rebuild_hashes();
+            self.generation += 1;
         }
 
         changed
@@ -463,6 +511,7 @@ impl Index {
     /// items are already sorted by time, so the first clip seen for an instance
     /// is its newest.
     pub fn machines(&self) -> Vec<(String, i64)> {
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut out: Vec<(String, i64)> = Vec::new();
 
         for item in &self.items {
@@ -472,7 +521,7 @@ impl Index {
                 continue;
             }
 
-            if !out.iter().any(|(id, _)| id == &item.machine) {
+            if seen.insert(item.machine.as_str()) {
                 out.push((item.machine.clone(), item.at));
             }
         }
@@ -1617,5 +1666,42 @@ mod tests {
                 when.year, when.month, when.day, when.hour, when.minute
             )
         );
+    }
+
+    /// The popup rebuilds its tab strip only when `generation` moved, so it has to
+    /// move on every change that can put a tab on screen or take one off — and
+    /// nowhere else, or the strip would be rebuilt for nothing on every rescan.
+    #[test]
+    fn the_generation_moves_only_when_the_index_does() {
+        let mut index = Index::default();
+        assert_eq!(index.generation(), 0);
+
+        assert!(index.insert(item("a", "mach1", 10)));
+        let loaded = index.generation();
+        assert!(loaded > 0);
+
+        // A row already known changes nothing.
+        assert!(!index.insert(item("a", "mach1", 10)));
+        assert_eq!(index.generation(), loaded);
+
+        // The same pin state is not a change; the other one is.
+        assert!(index.set_pinned("a", false));
+        assert_eq!(index.generation(), loaded);
+        assert!(index.set_pinned("a", true));
+        assert_ne!(index.generation(), loaded);
+
+        // A hidden set that did not move is not one either.
+        let shown = index.generation();
+        index.apply_hidden_state(&HashSet::from(["a".to_string()]));
+        assert_ne!(index.generation(), shown);
+        let tombstoned = index.generation();
+        index.apply_hidden_state(&HashSet::from(["a".to_string()]));
+        assert_eq!(index.generation(), tombstoned);
+
+        // And a batch remove only counts when it removes something.
+        index.forget_many(&HashSet::from(["nobody".to_string()]));
+        assert_eq!(index.generation(), tombstoned);
+        index.forget_many(&HashSet::from(["a".to_string()]));
+        assert_ne!(index.generation(), tombstoned);
     }
 }
