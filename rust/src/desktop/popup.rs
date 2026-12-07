@@ -157,7 +157,6 @@ impl Desktop {
             + gap * 4.0)
             .max(super::POPUP_MIN_WIDTH);
         let wanted_height = (chrome_height + row_step * 2.0).max(super::POPUP_MIN_HEIGHT);
-        let mut fitted = false;
         if let Some((x, y)) = ui.window_position() {
             let scale = ui.scale_factor() as f64;
             let anchor = crate::win::POINT {
@@ -170,7 +169,6 @@ impl Desktop {
             let target_width = width.max(wanted_width).min(max_width).ceil();
             let target_height = height.max(wanted_height).min(max_height).ceil();
             if (target_width - width).abs() > 2.0 || (target_height - height).abs() > 2.0 {
-                fitted = true;
                 ui.set_window_size(target_width, target_height);
                 let left = (area.left as f64 / scale) as f32;
                 let top = (area.top as f64 / scale) as f32;
@@ -182,35 +180,6 @@ impl Desktop {
                     ui.set_window_position(nx, ny);
                 }
             }
-        }
-
-        // The first popup a process shows comes up with only a few rows painted
-        // here, and nothing repaints the rest until the wheel moves. CPUI has no
-        // way to ask for a frame that ignores the damage — a repaint request only
-        // carries what changed, and nothing did — so ask for the window one pixel
-        // taller instead: a real resize makes the next frame draw whole, and the
-        // frame after that puts the saved size back. Once per process; the extra
-        // pixel lives for one frame and moves no row. A frame that already has a
-        // size to apply says nothing here, or it would undo that fit.
-        match self.popup_nudge {
-            1 if !fitted => {
-                self.popup_nudge = 2;
-                self.popup_nudge_restore = Some((width, height));
-                ui.set_window_size(width, height + 1.0);
-            }
-            // Asked on two frames: the frame that restores can run before the
-            // resize that grew the window has landed, and asking twice costs one
-            // frame while a missed restore would leave the popup a pixel taller
-            // for the session.
-            2 | 3 => {
-                if let Some((wanted_width, wanted_height)) = self.popup_nudge_restore {
-                    ui.set_window_size(wanted_width, wanted_height);
-                    self.popup_nudge = if self.popup_nudge == 2 { 3 } else { 0 };
-                } else {
-                    self.popup_nudge = 0;
-                }
-            }
-            _ => {}
         }
 
         let (accent, muted, warning) = (theme.accent, theme.muted, theme.warning);
@@ -235,6 +204,12 @@ impl Desktop {
         let mut menu_alive = false;
         let mut list_focus_response = None;
         let mut thumb_requests: Vec<String> = Vec::new();
+        // How many rows CPUI actually declared this pass. A list that comes up
+        // short either never got its height or never got its rows, and the box it
+        // was given cannot tell those apart: this count can.
+        let mut declared_rows = 0usize;
+        let mut declared_first = usize::MAX;
+        let mut declared_last = 0usize;
 
         let items = &self.items;
         let thumbs = &self.thumbs;
@@ -271,6 +246,9 @@ impl Desktop {
                         .h(list_height)
                         .stick_to_end()
                         .show(|ui, row| {
+                            declared_rows += 1;
+                            declared_first = declared_first.min(row);
+                            declared_last = declared_last.max(row);
                             let data = &items[row];
                             let is_selected = selected.contains(&row);
                             let row_background = if is_selected {
@@ -785,26 +763,48 @@ impl Desktop {
         }
 
         if let Some(list) = list_response {
-            // Once per open, from the second frame on: `rect` is the box the last
-            // frame laid out, so a list placed short, or partly above the window,
-            // says so here instead of only on screen. It is the one number that
-            // tells a row that never got a box from rows that were never drawn.
-            let rect = list.rect();
-            if rect.h > 0.0 && std::mem::take(&mut self.popup_report_frame) {
-                log::info(&format!(
-                    "popup list: x {:.0} y {:.0} w {:.0} h {:.0}, window {width:.0}x{height:.0} \
-                     at {:.2}x, {} item(s) in {visible_rows} row(s) of {row_step:.0}",
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    ui.scale_factor(),
-                    self.items.len()
-                ));
-            }
             if self.scroll_to_caret && !self.items.is_empty() {
                 ui.scroll_to_row(&list, self.caret.min(self.items.len() - 1));
                 self.scroll_to_caret = false;
+            }
+        }
+
+        // Two lines per open, from the frames that have a box: what the window
+        // measured, where it sits, what the list was given, and how many rows
+        // CPUI declared. A list that comes up showing only a few rows is either a
+        // box that never got its height, a row set that never got its rows, or a
+        // window hanging off the screen — and these numbers tell them apart.
+        if self.popup_report_frames > 0 {
+            if let Some(list) = list_response {
+                self.popup_report_frames -= 1;
+                let boxed = list.rect();
+                let place = match ui.window_position() {
+                    Some((x, y)) => {
+                        let scale = ui.scale_factor() as f64;
+                        let area = crate::win::work_area_at(crate::win::POINT {
+                            x: (x as f64 * scale).round() as i32,
+                            y: (y as f64 * scale).round() as i32,
+                        });
+                        format!(
+                            "at {x},{y} of work area {},{}-{},{}",
+                            area.left, area.top, area.right, area.bottom
+                        )
+                    }
+                    None => "at an unknown position".to_string(),
+                };
+                let first = if declared_rows == 0 { 0 } else { declared_first };
+                log::info(&format!(
+                    "popup frame: window {width:.0}x{height:.0} at {:.2}x {place}; chrome \
+                     {chrome_height:.0}, list {list_height:.0} of {available:.0} = {visible_rows} \
+                     row(s) of {row_step:.0}, {} item(s), {declared_rows} declared row(s) \
+                     {first}..={declared_last}, box {:.0},{:.0} {:.0}x{:.0}",
+                    ui.scale_factor(),
+                    self.items.len(),
+                    boxed.x,
+                    boxed.y,
+                    boxed.w,
+                    boxed.h
+                ));
             }
         }
 
