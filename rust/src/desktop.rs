@@ -410,6 +410,15 @@ pub struct Desktop {
     scroll_to_caret: bool,
     needs_refresh: bool,
     visible_rows: usize,
+    /// Frames left to redraw after the popup opens. The first frame lays the list
+    /// out from a viewport the window has not measured yet, and nothing after it
+    /// asks for another frame, so a list that came out short stayed short until
+    /// the pointer or the wheel moved. Two more frames cost nothing and fix it
+    /// without the user having to touch anything.
+    popup_redraws: u8,
+    /// Whether the next frame should log what the list came out as, so a report
+    /// of "only a few rows" can be told apart from "the index lost rows".
+    popup_report_frame: bool,
     /// Which half of the popup the last keystroke belongs to. Clicking a row
     /// puts it in the list; typing puts it back in the search box.
     list_focused: bool,
@@ -548,6 +557,8 @@ impl Desktop {
             scroll_to_caret: false,
             needs_refresh: false,
             visible_rows: 8,
+            popup_redraws: 0,
+            popup_report_frame: false,
             list_focused: false,
             search_focused: false,
             drag: None,
@@ -678,6 +689,8 @@ impl Desktop {
         self.help_was_open = false;
         self.delete_was_open = false;
         self.popup_dialog_open = false;
+        self.popup_redraws = 2;
+        self.popup_report_frame = true;
         self.refresh(true);
 
         let current = crate::current_settings();
@@ -1820,13 +1833,32 @@ fn family_available(saved: &str, installed: &[String]) -> bool {
 /// True for Ctrl/Cmd plus `key`, read from the raw shortcut list rather than
 /// `shortcut_pressed`: a focused text input would otherwise claim Ctrl+A and
 /// Ctrl+C before the list sees them.
+///
+/// The modifier is read from the hardware as well. CPUI learns that Ctrl is held
+/// from a modifier-change event on the window; a window that was created, or
+/// forced to the foreground, while the key was already down never sees that
+/// event, and then reports "no command" for every key that follows — which is
+/// exactly "Ctrl+C does nothing while the context menu still copies". The
+/// hardware state is the one answer that does not depend on who has the focus or
+/// on which window saw the press, the same reason `hotkey_key_counts` reads it.
 pub(super) fn command_key(ui: &Ui<'_>, key: char) -> bool {
-    ui.input().command
-        && ui.input().shortcuts.iter().any(|shortcut| {
-            matches!(shortcut.key, cpui::KeyCode::Char(found) if found == key)
-                && shortcut.mods.ctrl
-                && !shortcut.mods.alt
-        })
+    command_pressed(
+        ui.input(),
+        key,
+        win::key_held(win::VK_CONTROL as i32),
+        win::key_held(win::VK_MENU),
+    )
+}
+
+/// The rule itself, with the hardware state passed in, so a test can assert the
+/// case CPUI gets wrong: the press is there, but no modifier came with it.
+fn command_pressed(input: &cpui::Input, key: char, ctrl_held: bool, alt_held: bool) -> bool {
+    input.shortcuts.iter().any(|shortcut| {
+        matches!(shortcut.key, cpui::KeyCode::Char(found) if found == key)
+            && (shortcut.mods.ctrl || input.command || ctrl_held)
+            && !shortcut.mods.alt
+            && !alt_held
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -1879,6 +1911,29 @@ mod tests {
         // Function keys type nothing and are always allowed.
         assert!(hotkey_key_counts(0, f5));
         assert!(hotkey_key_counts(shift, f5));
+    }
+
+    #[test]
+    fn ctrl_c_copies_even_when_the_window_never_saw_the_modifier() {
+        // What CPUI holds when the popup window was created or forced to the
+        // foreground with Ctrl already down: the press is there, but neither the
+        // shortcut's ctrl nor the frame-wide command flag was ever set.
+        let mut input = cpui::Input::default();
+        input.shortcuts.push(cpui::Shortcut {
+            mods: cpui::Mods::default(),
+            key: cpui::KeyCode::Char('c'),
+        });
+        assert!(command_pressed(&input, 'c', true, false));
+
+        // Without the hardware saying Ctrl, a plain c is typing and must stay so.
+        assert!(!command_pressed(&input, 'c', false, false));
+        // Alt makes it another command, and another letter is another command too.
+        assert!(!command_pressed(&input, 'c', true, true));
+        assert!(!command_pressed(&input, 'x', true, false));
+
+        // The framework's own two signals still count on their own.
+        input.command = true;
+        assert!(command_pressed(&input, 'c', false, false));
     }
 
     #[test]

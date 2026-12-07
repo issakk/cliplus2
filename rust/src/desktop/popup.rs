@@ -65,16 +65,16 @@ impl Desktop {
 
         let menu_open = self.menu_row.is_some();
 
-        // Keys belong to the search box or the list. A filter control that has
-        // taken focus (an open select, a checkbox) keeps its own keys: the raw
-        // reads below would otherwise also paste or move the list under it.
+        // Navigation belongs to whoever holds the keyboard: a filter control that
+        // has taken focus (an open select, a checkbox) keeps its own arrows, and
+        // the raw reads below would otherwise move the list under it.
         let focus_owned = self.list_focused || self.search_focused;
 
         // Navigation must move real focus as well as the selected row.
         let mut want_list_focus = false;
         let mut action: Option<Action> = None;
-        if !dialog_open && !composing {
-            if !menu_open && focus_owned {
+        if !dialog_open && !composing && !menu_open {
+            if focus_owned {
                 let page = page_rows(self.visible_rows);
                 if raw_key(ui, Key::Up) {
                     self.move_caret(-1, shift);
@@ -92,27 +92,30 @@ impl Desktop {
                     self.move_caret(page, shift);
                     want_list_focus = true;
                 }
+            }
 
-                if command_key(ui, 'p') {
-                    action = Some(Action::Pin);
-                }
-                // As in the Win32 popup, Ctrl+C means the selected records even
-                // while the search box has the caret; Ctrl+A is the one that
-                // stays with the text there.
-                if command_key(ui, 'c') {
-                    action = Some(Action::Copy);
-                }
-                if command_key(ui, 'e') {
-                    action = Some(Action::Edit);
-                }
-                if command && raw_key(ui, Key::Tab) {
-                    // Focus stays where it was: main's tab shortcut never moved
-                    // the caret out of the search box. CPUI moves it for every
-                    // Tab it sees, so ask for the box back on the next frame.
-                    self.cycle_tab(if shift { -1 } else { 1 });
-                    self.popup_search_focus_pending = true;
-                    ui.request_repaint();
-                }
+            // The commands are the popup's, not the caret's: they read the press
+            // from the raw shortcut list and the modifier from the hardware, so
+            // they work whether the search box, the list or a filter control took
+            // the keyboard. That is what the Win32 popup did too — Ctrl+C meant
+            // the selected records even while its search box had the caret, and
+            // Ctrl+A was the one that stayed with the text there.
+            if command_key(ui, 'p') {
+                action = Some(Action::Pin);
+            }
+            if command_key(ui, 'c') {
+                action = Some(Action::Copy);
+            }
+            if command_key(ui, 'e') {
+                action = Some(Action::Edit);
+            }
+            if command && raw_key(ui, Key::Tab) {
+                // Focus stays where it was: main's tab shortcut never moved
+                // the caret out of the search box. CPUI moves it for every
+                // Tab it sees, so ask for the box back on the next frame.
+                self.cycle_tab(if shift { -1 } else { 1 });
+                self.popup_search_focus_pending = true;
+                ui.request_repaint();
             }
         }
 
@@ -130,6 +133,14 @@ impl Desktop {
         let available = (height - chrome_height).max(0.0);
         let (list_height, visible_rows) = list_layout(self.items.len(), available, row_step);
         self.visible_rows = visible_rows;
+        // This frame laid the list out from a viewport the window had only just
+        // reported, and nothing after it would ask for another one. Redrawing the
+        // same content once or twice costs nothing on a popup and makes a frame
+        // that came out short right itself without a wheel or a mouse move.
+        if self.popup_redraws > 0 {
+            self.popup_redraws -= 1;
+            ui.request_repaint();
+        }
         let thumb = (row_step - gap * 2.0).min(52.0);
         let kind_width = (theme.font_size_sm * 5.0 + theme.spacing * 4.0).max(104.0);
         let time_width = kind_width;
@@ -743,6 +754,22 @@ impl Desktop {
         }
 
         if let Some(list) = list_response {
+            // Once per open, from the second frame on: `rect` is the box the last
+            // frame laid out, so a list placed short, or partly above the window,
+            // says so here instead of only on screen. It is the one number that
+            // tells a row that never got a box from rows that were never drawn.
+            let rect = list.rect();
+            if rect.h > 0.0 && std::mem::take(&mut self.popup_report_frame) {
+                log::info(&format!(
+                    "popup list: x {:.0} y {:.0} w {:.0} h {:.0}, window {width:.0}x{height:.0}, \
+                     {} item(s) in {visible_rows} row(s) of {row_step:.0}",
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    self.items.len()
+                ));
+            }
             if self.scroll_to_caret && !self.items.is_empty() {
                 ui.scroll_to_row(&list, self.caret.min(self.items.len() - 1));
                 self.scroll_to_caret = false;
@@ -938,15 +965,22 @@ fn popup_chrome_height(theme: &Theme) -> f32 {
 }
 
 /// The list is as tall as the rows it holds, up to the space between the tab
-/// strip and the top padding. An empty list keeps the whole space so the hint
-/// does not sit under the search box.
+/// strip and the top padding, in whole rows. An empty list keeps the whole space
+/// so the hint does not sit under the search box.
+///
+/// Whole rows, not the leftover space: the bottom of the list is its last row, so
+/// a fractional tail is a row cut in half at the top of the viewport, and
+/// `visible_rows` (which PageUp/PageDown jump by) has to be the count it draws.
 fn list_layout(items: usize, available: f32, row_step: f32) -> (f32, usize) {
-    let height = if items == 0 {
-        available
-    } else {
-        ((items as f32) * row_step).min(available)
-    };
-    (height, ((height / row_step).floor() as usize).max(1))
+    let fits = ((available / row_step).floor() as usize).max(1);
+    if items == 0 {
+        // Nothing matched: the area stays, an empty list is not a broken one.
+        return (available, fits);
+    }
+    let rows = fits.min(items);
+    // Whole rows, but never more than there is: a list squeezed below one row
+    // still places one rather than vanishing.
+    ((rows as f32 * row_step).min(available), rows)
 }
 
 /// A page keeps one row of overlap, so a jump never lands blind.
@@ -1085,6 +1119,9 @@ mod tests {
     fn the_list_is_as_tall_as_the_rows_it_holds() {
         // Three rows of space, five clips: three rows shown.
         assert_eq!(list_layout(5, 138.0, 46.0), (138.0, 3));
+        // A fractional row is not half-placed: the list ends on a whole one, so
+        // the row next to the search box is never cut by the viewport.
+        assert_eq!(list_layout(5, 145.0, 46.0), (138.0, 3));
         // Two clips in the same space: the list shrinks to them, so the newest one
         // is still the row next to the search box.
         assert_eq!(list_layout(2, 138.0, 46.0), (92.0, 2));
