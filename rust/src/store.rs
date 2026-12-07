@@ -83,6 +83,10 @@ const RETAINED_CHARS: usize = 512;
 /// at all — and is handled by keeping the previous snapshot.
 const BUSY_TIMEOUT_MS: u64 = 3_000;
 
+/// Captures allowed to wait for the writer. Bigger than any real burst of copies
+/// and small enough that a stuck writer cannot fill memory with images.
+const QUEUE_MAX: usize = 32;
+
 /// One tab of the instance strip: which machine's clips the list shows, and
 /// what to call it. `id` is `None` for the tab that shows everything.
 #[derive(Clone, PartialEq, Eq)]
@@ -271,9 +275,25 @@ impl Store {
             return;
         }
 
+        let mut over = false;
+
         {
             let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
             queue.push((payload, context));
+            // Bounded: a script copying images faster than the disk takes them
+            // would otherwise hold every one of them in memory, and the newest are
+            // the ones worth keeping. The writer takes the whole queue at once, so
+            // this only ever holds what has not been picked up yet.
+            if queue.len() > QUEUE_MAX {
+                queue.remove(0);
+                over = true;
+            }
+        }
+
+        if over {
+            log::warn(&format!(
+                "capture queue over {QUEUE_MAX} items; the oldest was dropped"
+            ));
         }
 
         self.signal.notify_one();
@@ -417,7 +437,7 @@ impl Store {
         // it, whereas a row pointing at a missing blob is a broken entry.
         if let Some(name) = &blob_name {
             let path = directory.join(name);
-            fs::write(&path, &body).map_err(|err| format!("write {}: {err}", path.display()))?;
+            write_blob(&path, &body)?;
         }
 
         let record = ClipRecord {
@@ -1491,7 +1511,7 @@ impl Store {
         // pointer, which is the invariant the rest of the folder runs on.
         if let Some(name) = &blob_name {
             let path = db_path.with_file_name(name);
-            fs::write(&path, &body).map_err(|err| format!("write {}: {err}", path.display()))?;
+            write_blob(&path, &body)?;
         }
 
         update_row(&db_path, stem, &hash, inline, blob_name, body.len() as i64)?;
@@ -1886,6 +1906,37 @@ fn month_of(db_path: &Path) -> Option<String> {
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
+}
+
+/// Writes a blob so a reader never sees it half-written.
+///
+/// `fs::write` truncates first and then fills the file, and a sync client can pick
+/// it up in between: the far side then holds half a PNG while the row naming it is
+/// already there. A temp file in the same folder and a rename afterwards is the
+/// order `settings::save` already keeps — bytes first, then the name — and on NTFS
+/// the replace is atomic. The sync is there because the rename only orders the
+/// *name*: without it a power cut can leave the new name over bytes the disk never
+/// got.
+///
+/// The temp name ends in `.tmp`, so the folder scan steps over a leftover from a
+/// crash instead of taking it for a blob.
+fn write_blob(path: &Path, body: &[u8]) -> Result<(), String> {
+    let temp = path.with_extension("bin.tmp");
+
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        std::io::Write::write_all(&mut file, body)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("write {}: {err}", path.display()));
+    }
+
+    Ok(())
 }
 
 /// Opens a database for writing, creating it (and its month) when it is not there.

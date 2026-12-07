@@ -5,8 +5,8 @@ use std::sync::Arc;
 use cpui::{Color, Font, IconName, Key, Rect, Shortcut, Theme, Ui};
 
 use super::{
-    command_key, Action, Desktop, HELP_TEXT, HINT_WHEN_EMPTY, KIND_OPTIONS, LOADING_HINT,
-    ROW_HEIGHT, TIME_OPTIONS,
+    command_key, wake, Action, Desktop, Event, HELP_TEXT, HINT_WHEN_EMPTY, KIND_OPTIONS,
+    LOADING_HINT, ROW_HEIGHT, TIME_OPTIONS,
 };
 use crate::clip::ClipKind;
 use crate::log;
@@ -974,21 +974,58 @@ impl Desktop {
             }
             if confirm {
                 ui.close_dialog("delete");
-                let (deleted, marked) = self.store.delete_selected(&stems);
-                log::info(&format!(
-                    "{deleted} clip(s) deleted by hand, {marked} tombstoned"
-                ));
                 self.delete_stems.clear();
                 self.menu_row = None;
 
-                let caret = self.caret;
-                self.refresh(true);
-                if !self.items.is_empty() {
-                    self.select_row(caret.min(self.items.len() - 1));
-                }
+                // Off the frame: hundreds of rows with an image each means hundreds
+                // of transactions and file deletes, and on a synced folder that is
+                // seconds during which this thread pumps no messages at all — the
+                // window stops answering everything, including being closed. The
+                // list catches up when the report comes back.
+                self.start_delete(stems);
                 ui.request_repaint();
             }
         }
+    }
+}
+
+impl Desktop {
+    /// Hands a hand delete off to a worker.
+    ///
+    /// The cleanup page already works this way — store call on a thread, report
+    /// back as an `Event` — and the same reason applies: this thread has a window
+    /// to keep answering.
+    pub(super) fn start_delete(&mut self, stems: Vec<String>) {
+        let store = Arc::clone(&self.store);
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+
+        log::info(&format!("deleting {} clip(s) off the UI thread", stems.len()));
+        std::thread::spawn(move || {
+            let (deleted, marked) = store.delete_selected(&stems);
+            let _ = tx.send(Event::Deleted { deleted, marked });
+            wake(&waker);
+        });
+    }
+
+    /// Applies the result of a hand delete.
+    pub(super) fn finish_deleted(&mut self, deleted: usize, marked: usize) {
+        log::info(&format!(
+            "{deleted} clip(s) deleted by hand, {marked} tombstoned"
+        ));
+
+        if !self.popup_open {
+            return;
+        }
+
+        // The rows left the index on the worker, so one refresh drops them from the
+        // list; the caret stays where it was, clamped to whatever is left.
+        let caret = self.caret;
+        self.refresh(true);
+        if !self.items.is_empty() {
+            self.select_row(caret.min(self.items.len() - 1));
+        }
+        wake(&self.waker);
     }
 }
 

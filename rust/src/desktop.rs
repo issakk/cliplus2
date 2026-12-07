@@ -157,6 +157,10 @@ pub enum Event {
     Platform(crate::platform::PlatformEvent),
     Thumb(ThumbResult),
     Hydrated(Hydrated),
+    /// A hand delete finished off the UI thread. `deleted` counts rows that are
+    /// gone, `marked` the ones that got a tombstone because the database belongs
+    /// to another instance's month.
+    Deleted { deleted: usize, marked: usize },
     Usage(Box<UsageScan>),
     Bins(Box<BinPreview>),
     Dupes(Box<DupeScan>),
@@ -1129,6 +1133,7 @@ impl Desktop {
             }
             Event::Thumb(result) => self.finish_thumb(result),
             Event::Hydrated(done) => self.finish_hydrated(done, app),
+            Event::Deleted { deleted, marked } => self.finish_deleted(deleted, marked),
             Event::Usage(scan) => {
                 // Not gated on the window: the scan is started by the settings
                 // button in the same frame that asks for the window, so it can

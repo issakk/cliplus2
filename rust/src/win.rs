@@ -603,6 +603,10 @@ extern "system" {
     pub fn GetClipboardData(uFormat: u32) -> HANDLE;
     pub fn SetClipboardData(uFormat: u32, hMem: HANDLE) -> HANDLE;
     pub fn RegisterClipboardFormatW(lpszFormat: PCWSTR) -> u32;
+    /// Explorer registers "TaskbarCreated" at run time and broadcasts it after
+    /// it restarts; that message is the only notice the tray gets that its icon
+    /// is gone.
+    pub fn RegisterWindowMessageW(lpString: PCWSTR) -> u32;
     pub fn EnumClipboardFormats(format: u32) -> u32;
     pub fn EmptyClipboard() -> i32;
 
@@ -1060,9 +1064,19 @@ pub fn acquire_single_instance(name: &[u16]) -> bool {
             return true;
         }
 
-        // The handle is intentionally leaked: it must stay alive for the whole
-        // process lifetime for the guard to mean anything.
-        GetLastError() != ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Close the handle we were just given: while any handle to the named
+            // mutex is open the name counts as taken, ours included. A restart
+            // that waits for the previous process has to be able to succeed on a
+            // later attempt, and leaking this one would have kept it blocked
+            // forever.
+            CloseHandle(handle);
+            return false;
+        }
+
+        // Kept on purpose: it must stay open for the whole process lifetime for
+        // the guard to mean anything.
+        true
     }
 }
 
@@ -1195,7 +1209,13 @@ pub fn app_icon(size: u32) -> HICON {
             break;
         }
 
-        let side = APP_ICON[base].max(1) as u32;
+        // A zero side in the directory means 256, not "unknown": reading it as 1
+        // made the 256px image score as the worst possible match for every
+        // request and never be chosen.
+        let side = match APP_ICON[base] {
+            0 => 256u32,
+            value => u32::from(value),
+        };
         let bytes = u32::from_le_bytes([
             APP_ICON[base + 8],
             APP_ICON[base + 9],

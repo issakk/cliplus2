@@ -35,16 +35,13 @@ fn main() {
     std::panic::set_hook(Box::new(|info| log::error(&format!("panic: {info}"))));
 
     log::info("=== ClipPlus (rust) starting ===");
-    let settings = settings::Settings::load();
-    log::info(&format!(
-        "machine={} syncRoot={} hotkey={}",
-        settings.machine_id,
-        settings.sync_root.display(),
-        settings.hotkey
-    ));
-    set_settings(settings.clone());
 
-    if !win::acquire_single_instance(&win::wide(INSTANCE_MUTEX)) {
+    // `--restart` is written by the tray's restart item. The process that is
+    // quitting still owns the mutex for as long as its queue takes to flush, so
+    // the new one has to wait instead of refusing to start.
+    let restarting = std::env::args().any(|arg| arg == "--restart");
+
+    if !acquire_instance(restarting) {
         log::warn("another ClipPlus instance owns the single-instance mutex; exiting");
         // Silent exit is the worst possible outcome here: the mutex is shared
         // with an older ClipPlus install on purpose, so "nothing happened" is
@@ -56,6 +53,18 @@ fn main() {
         );
         return;
     }
+
+    // Only after the mutex: `Settings::load` rewrites settings.json on every
+    // start, and a second launch that is about to exit must not overwrite the
+    // file the running instance is still saving.
+    let settings = settings::Settings::load();
+    log::info(&format!(
+        "machine={} syncRoot={} hotkey={}",
+        settings.machine_id,
+        settings.sync_root.display(),
+        settings.hotkey
+    ));
+    set_settings(settings.clone());
 
     // CPUI paints its own dark widgets, but the tray menu is still the shell's;
     // asking the process for dark menus is what the old build got from this too.
@@ -112,6 +121,35 @@ fn main() {
         log::error(&format!("CPUI event loop ended with an error: {err}"));
     }
     log::info("=== ClipPlus stopping ===");
+}
+
+/// Takes the single-instance mutex, waiting for the previous process when this
+/// one is the second half of a restart.
+///
+/// The wait is bounded and only applies to a restart: a plain second launch is
+/// the user double-clicking the exe, and that should say "already running" at
+/// once rather than sit there for ten seconds.
+fn acquire_instance(restarting: bool) -> bool {
+    let name = win::wide(INSTANCE_MUTEX);
+    if win::acquire_single_instance(&name) {
+        return true;
+    }
+    if !restarting {
+        return false;
+    }
+
+    log::info("restart: waiting for the previous process to let go of the mutex");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if win::acquire_single_instance(&name) {
+            log::info("restart: took over from the previous process");
+            return true;
+        }
+    }
+
+    log::error("restart: the previous process never let go of the mutex");
+    false
 }
 
 /// Snapshot of the live settings. Cloned, because callers outlive the lock.

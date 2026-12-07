@@ -228,9 +228,7 @@ impl Settings {
         // crash mid-write leaves the previous settings intact instead of a
         // half JSON that loads as defaults. The storage layer runs on the same
         // rule — bytes first, pointer second.
-        let temp = self.app_dir.join(format!("{SETTINGS_FILE}.tmp"));
-        fs::write(&temp, text)?;
-        fs::rename(&temp, self.app_dir.join(SETTINGS_FILE))
+        write_atomic(&self.app_dir.join(SETTINGS_FILE), text.as_bytes())
     }
 
     fn normalize_font_preferences(&mut self) {
@@ -371,10 +369,22 @@ fn resolve_sync_root(app_dir: &Path, over: Option<&str>) -> (PathBuf, bool) {
     if let Some(value) = over {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            // Taken as typed. The user may be pointing at a provider this code has
-            // never heard of, and guessing "that does not look like a cloud folder"
-            // from the path would be wrong more often than it is right.
-            return (PathBuf::from(trimmed), false);
+            let path = PathBuf::from(trimmed);
+            if path.is_absolute() {
+                // Taken as typed. The user may be pointing at a provider this code
+                // has never heard of, and guessing "that does not look like a cloud
+                // folder" from the path would be wrong more often than it is right.
+                return (path, false);
+            }
+
+            // A relative path resolves against the working directory, which for the
+            // startup task is `System32`: every capture then fails to create its
+            // folder and the history silently stops growing. Refusing it here puts
+            // the fallback in place with one line in the log instead of leaving the
+            // user to wonder where their clips went.
+            log::error(&format!(
+                "SyncRootOverride is not an absolute path ({trimmed}); ignored"
+            ));
         }
     }
 
@@ -391,17 +401,57 @@ fn resolve_sync_root(app_dir: &Path, over: Option<&str>) -> (PathBuf, bool) {
     (app_dir.join("sync"), true)
 }
 
+/// Writes `bytes` to `path` through a temp file in the same directory.
+///
+/// The rename is what makes the swap atomic; `sync_all` is what makes the bytes
+/// real before the name moves, so a power cut cannot leave the new name over data
+/// the disk never got. The temp name carries the process id: a second instance can
+/// be writing its own copy at the same moment, and two processes sharing one temp
+/// file is a half-written file that one of them then renames into place.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+        })?;
+    let temp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+
+    written
+}
+
 fn load_machine_id(dir: &Path) -> String {
     let path = dir.join(MACHINE_ID_FILE);
+
     if let Ok(text) = fs::read_to_string(&path) {
         let existing = text.trim();
         if !existing.is_empty() {
             return existing.to_string();
         }
+
+        // A blank file is not a first run — a sync client or an antivirus emptied
+        // it. This machine's history lives under the old id, so keep the file that
+        // is there and say so, rather than quietly starting a second shard that
+        // nothing will ever read the first one back from.
+        let kept = dir.join(format!("{MACHINE_ID_FILE}.empty"));
+        let _ = fs::rename(&path, &kept);
+        log::warn("machine.id was empty; generating a new id (the old file is machine.id.empty)");
     }
 
     let id = fresh_machine_id();
-    if let Err(err) = fs::write(&path, &id) {
+    if let Err(err) = write_atomic(&path, id.as_bytes()) {
         log::error(&format!("machine.id write failed: {err}"));
     }
     id

@@ -61,6 +61,11 @@ static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 /// the sequence number filters those for free.
 static LAST_CLIPBOARD_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
+/// `RegisterWindowMessageW("TaskbarCreated")`, or 0 when registration failed.
+/// Explorer broadcasts it after a restart, and every tray icon it drew is gone by
+/// then — with no icon there is no menu, and the menu is the only way to quit.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
 /// 启动平台线程。`sink` 之后就不再更换——UI 形态在进程生命周期内不变。
 pub fn start(sink: Sink) {
     let _ = SINK.set(sink);
@@ -188,6 +193,19 @@ fn platform_main() {
         ));
     }
 
+    // Registered before the icon goes up, so a restart of Explorer during startup
+    // is already covered. The name is Explorer's, not ours: it is the one string
+    // both processes agree on.
+    let name = win::wide("TaskbarCreated");
+    let taskbar_created = unsafe { win::RegisterWindowMessageW(name.as_ptr()) };
+    if taskbar_created == 0 {
+        log::warn(&format!(
+            "RegisterWindowMessageW failed, err {}; the tray icon will not come back if Explorer restarts",
+            win::last_error()
+        ));
+    }
+    TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
+
     if let Some(settings) = crate::current_settings() {
         tray::add(hwnd, &settings);
     }
@@ -235,6 +253,19 @@ extern "system" fn wnd_proc(
     wparam: win::WPARAM,
     lparam: win::LPARAM,
 ) -> win::LRESULT {
+    // A registered message has no constant to match on, so it is checked before
+    // the match below. `message != 0` keeps a failed registration (stored as 0)
+    // from swallowing WM_NULL.
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
+    if message != 0 && message == taskbar_created {
+        if let Some(settings) = crate::current_settings() {
+            if tray::add(hwnd, &settings) {
+                log::info("tray icon restored after Explorer restarted");
+            }
+        }
+        return 0;
+    }
+
     match message {
         win::WM_CLIPBOARDUPDATE => {
             handle_clipboard_update();

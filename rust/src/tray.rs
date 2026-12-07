@@ -23,6 +23,7 @@ const CMD_SETTINGS: i32 = 2;
 const CMD_AUTOSTART: i32 = 3;
 const CMD_QUIT: i32 = 4;
 const CMD_OPEN_SETTINGS_FILE: i32 = 5;
+const CMD_RESTART: i32 = 6;
 
 static OWNER: AtomicIsize = AtomicIsize::new(0);
 static SYNC_ROOT: OnceLock<String> = OnceLock::new();
@@ -116,6 +117,7 @@ fn show_menu() {
             "开机自启",
         );
         append(menu, win::MF_SEPARATOR, 0, "");
+        append(menu, win::MF_STRING, CMD_RESTART, "重启应用");
         append(menu, win::MF_STRING, CMD_QUIT, "退出");
 
         let point = win::cursor_position();
@@ -169,10 +171,39 @@ fn handle_command(command: i32) {
                 log::error("autostart could not be changed");
             }
         }
+        CMD_RESTART => restart(),
         // Routed through the sink so both UIs share one shutdown path; it ends
         // on the platform thread as `WM_APP_QUIT` → `quit_now`.
         CMD_QUIT => platform::emit(PlatformEvent::Quit),
         _ => {}
+    }
+}
+
+/// Starts a second copy of this exe and lets this one quit.
+///
+/// The order is the opposite of a normal launch on purpose: the new process is
+/// told `--restart`, which makes it wait for this one's single-instance mutex
+/// instead of showing "another ClipPlus is running" and exiting. Spawning first
+/// and quitting after keeps the gap short — there is never a moment with no
+/// ClipPlus to paste from, only one that is not listening yet.
+fn restart() {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            log::error(&format!("restart: cannot resolve the exe path: {err}"));
+            return;
+        }
+    };
+
+    match std::process::Command::new(&exe).arg("--restart").spawn() {
+        Ok(_) => {
+            log::info("restart: a new process was started; this one is quitting");
+            platform::emit(PlatformEvent::Quit);
+        }
+        Err(err) => log::error(&format!(
+            "restart failed to start {}: {err}",
+            exe.display()
+        )),
     }
 }
 
