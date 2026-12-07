@@ -1375,6 +1375,49 @@ mod tests {
         }
     }
 
+    /// A fresh popup must open with the list at its end: the newest clip's row
+    /// sits against the tab strip, not floating with empty list between the two.
+    ///
+    /// `scroll_to_row` needs the list's viewport to work out how far to scroll,
+    /// and on the frame a window is created the list has not been laid out yet, so
+    /// CPUI uses the window's height instead of the list's. That lands the list
+    /// short of its end by exactly the difference between the two — the newest
+    /// rows fall below the visible area and the list looks like a few rows with a
+    /// wide gap in front of the search box. Only the first popup a process opens
+    /// is affected: by the next open the viewport is measured.
+    #[test]
+    fn a_fresh_popup_opens_with_the_list_at_its_end() {
+        use cpui::accesskit::Role;
+        for (width, height) in [
+            (super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT),
+            (892.0, 607.0),
+        ] {
+            let mut harness = harness_with((0usize..300).map(clip).collect());
+            let (mut ctx, mut target) = surface(width, height);
+            // Two frames, as the window gets: the row request is consumed by the
+            // second pass, and a list that landed short stays short.
+            frame(&mut harness, &mut ctx, &mut target);
+            let tree = frame(&mut harness, &mut ctx, &mut target);
+
+            let newest = painted_text(&tree, Role::Label, &clip(299).meta)
+                .expect("the newest row is painted")
+                .bounds()
+                .expect("painted bounds");
+            let tab = painted_text(&tree, Role::Tab, "全部")
+                .expect("the tab strip")
+                .bounds()
+                .expect("painted bounds");
+            let gap = tab.y0 - newest.y1;
+            assert!(
+                gap < 60.0,
+                "the newest row floats {gap:.0} px above the tab strip in {width}x{height}"
+            );
+            // The row above it too, so this is the end of the list and not a one-row
+            // window that happened to land here.
+            assert!(painted_text(&tree, Role::Label, &clip(298).meta).is_some());
+        }
+    }
+
     #[test]
     fn an_empty_history_paints_its_hint_and_dock_inside_the_first_two_frames() {
         let mut harness = harness_with(Vec::new());
