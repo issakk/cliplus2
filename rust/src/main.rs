@@ -67,10 +67,14 @@ fn main() {
     let store = Arc::new(store::Store::new(settings));
     let _ = STORE.set(Arc::clone(&store));
 
-    // Hashing and disk I/O never touch the window thread.
+    // Hashing and disk I/O never touch the window thread. The handle is kept so
+    // `shutdown` below can wait for the writer and drain what is left.
     {
-        let store = Arc::clone(&store);
-        std::thread::spawn(move || store.run_writer());
+        let writer = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || store.run_writer())
+        };
+        store.set_writer(writer);
     }
     {
         let store = Arc::clone(&store);
@@ -100,6 +104,9 @@ fn main() {
         platform::request_quit();
     }
     platform::shutdown();
+    // After the platform thread, so nothing new can arrive; before the process
+    // goes, so the last copy is not still sitting in the queue.
+    store.shutdown();
 
     if let Err(err) = result {
         log::error(&format!("CPUI event loop ended with an error: {err}"));

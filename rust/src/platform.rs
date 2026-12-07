@@ -280,20 +280,30 @@ extern "system" fn wnd_proc(
 
 fn handle_clipboard_update() {
     let sequence = win::clipboard_sequence_number();
-    if LAST_CLIPBOARD_SEQUENCE.swap(sequence, Ordering::SeqCst) != sequence {
-        let Some(capture) = clipboard::read() else {
-            return;
-        };
-        // 来源窗口在捕获那一刻读,也就是这条线程上:等转换线程跑完,用户
-        // 早移开了,前台已经是别家窗口。
-        let context = clipboard::capture_context();
+    if LAST_CLIPBOARD_SEQUENCE.load(Ordering::SeqCst) == sequence {
+        return;
+    }
 
-        match capture_tx() {
-            Some(tx) => {
-                let _ = tx.send((capture, context));
-            }
-            None => log::warn("capture worker unavailable; this copy was skipped"),
+    // The number is only recorded once the read worked. Recording it up front
+    // turned one transient `OpenClipboard` conflict — Office and browsers hold
+    // the clipboard for a moment after a copy — into a copy lost for good: the
+    // repeat `WM_CLIPBOARDUPDATE` that usually follows carries the same number,
+    // and it was filtered out here as a duplicate.
+    let Some(capture) = clipboard::read() else {
+        return;
+    };
+
+    LAST_CLIPBOARD_SEQUENCE.store(sequence, Ordering::SeqCst);
+
+    // 来源窗口在捕获那一刻读,也就是这条线程上:等转换线程跑完,用户
+    // 早移开了,前台已经是别家窗口。
+    let context = clipboard::capture_context();
+
+    match capture_tx() {
+        Some(tx) => {
+            let _ = tx.send((capture, context));
         }
+        None => log::warn("capture worker unavailable; this copy was skipped"),
     }
 }
 

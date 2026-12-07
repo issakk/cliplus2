@@ -186,7 +186,20 @@ impl Settings {
             Ok(text) => match serde_json::from_str::<Settings>(&text) {
                 Ok(parsed) => parsed,
                 Err(err) => {
-                    log::error(&format!("settings.json unreadable ({err}), using defaults"));
+                    // Keep the text exactly as the user left it. The defaults are
+                    // written over this file at the end of the function, so a stray
+                    // comma in a hand edit would otherwise take the hotkey, the sync
+                    // root and the font size with it and leave nothing to diagnose.
+                    let kept = path.with_extension("json.bad");
+                    match fs::rename(&path, &kept) {
+                        Ok(()) => log::error(&format!(
+                            "settings.json unreadable ({err}), using defaults; the file was kept as {}",
+                            kept.display()
+                        )),
+                        Err(keep) => log::error(&format!(
+                            "settings.json unreadable ({err}), using defaults (no copy kept: {keep})"
+                        )),
+                    }
                     Settings::default()
                 }
             },

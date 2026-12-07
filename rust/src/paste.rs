@@ -80,14 +80,55 @@ pub fn paste_back(target: isize, payload: &ClipPayload) {
     }
 
     if receiver == 0 && target != 0 {
-        win::set_foreground(target);
+        // A fresh deadline: the wait above usually spends its whole budget on a
+        // target that never came forward, and reusing it would make this second
+        // wait a no-op that always falls through to `receiver = target`.
+        let raised = win::focus_window(target);
+        let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if unsafe { win::GetForegroundWindow() } == target {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        receiver = target;
+
+        // Believe the window manager, not the request. `SetForegroundWindow` is
+        // refused whenever Windows decides this process has not earned the
+        // foreground, and something else may have taken it in the meantime;
+        // injecting a keystroke on the assumption that it worked pastes the clip
+        // into whichever window actually is in front — the one case the popup is
+        // supposed to keep it out of.
+        //
+        // Compared by top-level window in both directions: the focus owner is
+        // usually a child of the target, and taking it as the receiver would stop
+        // a console being recognised as one.
+        let landed = win::foreign_input_owner();
+        let landed_root = win::root_window(landed);
+        let target_root = win::root_window(target);
+        let front = unsafe { win::GetForegroundWindow() };
+        let front_root = win::root_window(front);
+
+        let landed_is_target = landed_root != 0 && landed_root == target_root;
+        let front_is_target = target_root != 0 && front_root == target_root;
+
+        if !landed_is_target && !front_is_target {
+            log::warn(&format!(
+                "paste abandoned: raising {} {} and it never came forward (front {}); \
+                 not injecting into a window the user did not pick",
+                describe_window(target),
+                if raised { "was accepted" } else { "was refused" },
+                describe_window(front),
+            ));
+            return;
+        }
+
+        // A palette that took the input while the target was being raised is where
+        // the keystroke lands, which is what the wait above trusts too.
+        receiver = if landed != 0 && !landed_is_target {
+            landed
+        } else {
+            target
+        };
     }
 
     // How long the focus took to come back: the part of a paste the user waits

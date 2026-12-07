@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
@@ -213,6 +213,12 @@ pub struct Store {
     index: Mutex<Index>,
     queue: Mutex<Vec<(ClipPayload, ClipContext)>>,
     signal: Condvar,
+    /// Set by `shutdown`: the writer stops at the top of its loop instead of
+    /// draining again, and the caller writes what is left.
+    stopping: AtomicBool,
+    /// The writer's handle, so `shutdown` waits for the item in flight instead of
+    /// guessing at how long it takes.
+    writer: Mutex<Option<thread::JoinHandle<()>>>,
     /// `(len, mtime)` of every database already read, so the periodic rescan
     /// re-reads what changed instead of every row of every month every minute.
     loaded: Mutex<HashMap<PathBuf, (u64, i64)>>,
@@ -240,6 +246,8 @@ impl Store {
             index: Mutex::new(Index::default()),
             queue: Mutex::new(Vec::new()),
             signal: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            writer: Mutex::new(None),
             loaded: Mutex::new(HashMap::new()),
             unreadable: Mutex::new(HashMap::new()),
             last_scan: AtomicI64::new(0),
@@ -286,11 +294,67 @@ impl Store {
     }
 
     pub fn run_writer(&self) {
-        loop {
+        // Runs until `shutdown` asks it to stop. It finishes what it has already
+        // taken before it leaves, so the queue only ever holds work no thread is
+        // in the middle of, and `shutdown` writes exactly that remainder.
+        while !self.stopping.load(Ordering::SeqCst) {
             for (payload, context) in self.drain(Duration::from_millis(500)) {
                 if let Err(err) = self.persist(payload, &context) {
                     log::error(&format!("clip persist failed: {err}"));
                 }
+            }
+        }
+    }
+
+    /// Keeps the writer thread's handle, so `shutdown` can join it.
+    ///
+    /// The spawn stays at the call site because the thread needs its own `Arc`
+    /// and only this side keeps the join handshake.
+    pub fn set_writer(&self, handle: thread::JoinHandle<()>) {
+        let mut slot = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = Some(handle);
+    }
+
+    /// Stops the writer and writes whatever it had not taken yet.
+    ///
+    /// Without this, quitting right after a copy drops it: the writer is the only
+    /// thread on the capture path and it never ends, so the queue's contents die
+    /// with the process. The loss window was one `persist` — seconds, for an image.
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.signal.notify_all();
+
+        // Taken and released before the join: the writer never touches this slot,
+        // but holding a lock across a blocking call is how a shutdown path turns
+        // into a hang the day someone adds a second writer.
+        let writer = {
+            let mut slot = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+            slot.take()
+        };
+        if let Some(handle) = writer {
+            if handle.join().is_err() {
+                // The panic message itself is already in the log: `main` installs
+                // a hook for exactly that.
+                log::error("writer thread panicked; its clip may not be on disk");
+            }
+        }
+
+        let pending = {
+            let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *queue)
+        };
+
+        if pending.is_empty() {
+            return;
+        }
+
+        log::info(&format!(
+            "shutdown: writing {} queued clip(s)",
+            pending.len()
+        ));
+        for (payload, context) in pending {
+            if let Err(err) = self.persist(payload, &context) {
+                log::error(&format!("shutdown: clip persist failed: {err}"));
             }
         }
     }
@@ -1655,15 +1719,9 @@ fn update_row(
     blob: Option<String>,
     length: i64,
 ) -> Result<(), String> {
-    // Read-write without the create flag: `Connection::open` would happily
-    // make a fresh empty database here, and an edit that arrives after the
-    // row's month was deleted must not leave litter in a synced folder.
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| format!("open {}: {err}", db_path.display()))?;
-    let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    // Never create the month: an edit that arrives after the row's database was
+    // deleted must not leave litter in a synced folder.
+    let conn = open_existing_rw(db_path)?;
 
     let changed = conn
         .execute(
@@ -1686,14 +1744,9 @@ const BUMP_ROW: &str = "
 UPDATE clips SET at = ?1, app = ?2, title = ?3 WHERE stem = ?4";
 
 fn bump_row(db_path: &Path, stem: &str, at: i64, app: &str, title: &str) -> Result<(), String> {
-    // The same flags `update_row` opens with: never create a month that does
-    // not exist, so a bump racing a deleted month litters nothing.
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| format!("open {}: {err}", db_path.display()))?;
-    let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    // Never create a month that does not exist, so a bump racing a deleted month
+    // litters nothing.
+    let conn = open_existing_rw(db_path)?;
 
     let changed = conn
         .execute(BUMP_ROW, params![at, app, title, stem])
@@ -1781,7 +1834,7 @@ fn delete_clips(items: &[ClipItem]) -> Vec<ClipItem> {
 /// one journal write and one fsync instead of one per row — so a failure marks
 /// the whole batch.
 fn delete_rows(db_path: &Path, stems: &[&str]) -> Vec<String> {
-    let result = open_rw(db_path).and_then(|mut conn| {
+    let result = open_existing_rw(db_path).and_then(|mut conn| {
         let transaction = conn.transaction().map_err(|err| err.to_string())?;
 
         {
@@ -1835,8 +1888,29 @@ fn month_of(db_path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Opens a database for writing, creating it (and its month) when it is not there.
+///
+/// Only the insert path wants this. Everything that rewrites an existing row goes
+/// through `open_existing_rw`.
 fn open_rw(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|err| format!("open {}: {err}", path.display()))?;
+    let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+    Ok(conn)
+}
+
+/// Read-write without the create flag.
+///
+/// `Connection::open` would happily make a fresh empty database here, and that is
+/// the one thing a synced folder cannot absorb: a zero-byte `clips.db` left behind
+/// by a delete or an edit that arrived after the month was removed is unreadable
+/// forever, and every later scan reports it as a broken month the user can see and
+/// cannot heal.
+fn open_existing_rw(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| format!("open {}: {err}", path.display()))?;
     let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
     Ok(conn)
 }
@@ -2061,6 +2135,58 @@ mod tests {
         // No month folder to read: left alone rather than assumed deletable.
         let flat = item("other", DB_NAME);
         assert!(!deletable(&flat, "local", "2026-02"));
+    }
+
+    /// A delete that arrives after the row's month was removed has to fail, not
+    /// leave an empty database behind: zero-byte `clips.db` is unreadable forever,
+    /// so every later scan reports a broken month the user can see and cannot heal.
+    #[test]
+    fn deleting_from_a_missing_month_creates_no_database() {
+        let dir = scratch("deletemissing");
+        let path = dir.join("2026-02").join(DB_NAME);
+
+        let failed = delete_rows(&path, &["gone"]);
+
+        assert_eq!(failed, vec!["gone".to_string()]);
+        assert!(!path.exists());
+    }
+
+    /// Quitting right after a copy must not drop it: once `shutdown` returns the
+    /// writer is gone, and whatever it had not taken has been written.
+    #[test]
+    fn shutdown_writes_clips_that_were_still_queued() {
+        let (store, dir) = cleanup_store("shutdown");
+
+        store.enqueue(
+            ClipPayload::Text("the last copy before quit".to_string()),
+            ClipContext::default(),
+        );
+        store.shutdown();
+
+        // Which month folder it lands in is `persist`'s business: find the one
+        // database it wrote rather than recompute the bucket and race a midnight.
+        let mut databases = Vec::new();
+        let mut pending = vec![dir.join("sync")];
+        while let Some(next) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&next) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().and_then(|name| name.to_str()) == Some(DB_NAME) {
+                    databases.push(path);
+                }
+            }
+        }
+
+        assert_eq!(databases.len(), 1, "one database, in this machine's folder");
+        let rows = read_all(&databases[0]);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text.as_deref(), Some("the last copy before quit"));
+        assert_eq!(rows[0].machine, "mach1");
     }
 
     fn read_all(path: &Path) -> Vec<Row> {
