@@ -425,6 +425,9 @@ pub struct Desktop {
     /// rows" can be told apart from "the index lost rows", from a box that never
     /// got its height, and from a window hanging off the screen.
     popup_report_frames: u8,
+    /// Frames left to read the popup's pixels back from the window, to check that
+    /// what was laid out also reached the screen.
+    popup_pixels: u8,
     /// Which half of the popup the last keystroke belongs to. Clicking a row
     /// puts it in the list; typing puts it back in the search box.
     list_focused: bool,
@@ -566,6 +569,7 @@ impl Desktop {
             visible_rows: 8,
             popup_redraws: 0,
             popup_report_frames: 0,
+            popup_pixels: 0,
             list_focused: false,
             search_focused: false,
             drag: None,
@@ -698,6 +702,7 @@ impl Desktop {
         self.popup_dialog_open = false;
         self.popup_redraws = 2;
         self.popup_report_frames = 2;
+        self.popup_pixels = 2;
         self.refresh(true);
         self.scroll_to_end = true;
         self.scroll_to_caret = false;

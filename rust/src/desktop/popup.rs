@@ -815,6 +815,55 @@ impl Desktop {
             }
         }
 
+        // What the screen actually shows, band by band down the list: a band that
+        // reads as the window background has nothing drawn in it. The tree can be
+        // right while the pixels are not, and that is the one thing no line before
+        // this could see. Two reads, on the first frames whose window is visible,
+        // so the first picture the user sees is one of them.
+        if self.popup_pixels > 0 {
+            if let Some(boxed) = list_response
+                .map(|list| list.rect())
+                .filter(|rect| rect.h > 0.0)
+            {
+                let hwnd = crate::win::find_own_visible_window("ClipPlus");
+                if hwnd != 0 {
+                    let scale = ui.scale_factor() as f32;
+                    let pixel = |x: f32, y: f32| {
+                        crate::win::client_pixel(
+                            hwnd,
+                            (x * scale).round() as i32,
+                            (y * scale).round() as i32,
+                        )
+                    };
+                    // Inside the window's padding, where nothing is ever drawn.
+                    match pixel(width - 3.0, 3.0) {
+                        Some(blank) => {
+                            self.popup_pixels -= 1;
+                            let step = boxed.h / visible_rows.max(1) as f32;
+                            let mut bands = String::new();
+                            for band in 0..visible_rows.clamp(1, 8) {
+                                let y = boxed.y + step * (band as f32 + 0.5);
+                                let mut drawn = 0u8;
+                                for share in [0.08, 0.5, 0.92] {
+                                    if pixel(boxed.x + boxed.w * share, y) != Some(blank) {
+                                        drawn += 1;
+                                    }
+                                }
+                                if band > 0 {
+                                    bands.push(' ');
+                                }
+                                bands.push(char::from(b'0' + drawn));
+                            }
+                            log::info(&format!(
+                                "popup pixels: {bands} of 3 samples per row, top row first"
+                            ));
+                        }
+                        None => log::info("popup pixels: the window cannot be read back"),
+                    }
+                }
+            }
+        }
+
         self.start_thumb_requests(thumb_requests);
 
         // Escape is read after everything is declared, so an open menu, select
