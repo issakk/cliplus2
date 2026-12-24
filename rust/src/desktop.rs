@@ -23,7 +23,7 @@ use crate::clip::ClipPayload;
 use crate::index::{ChipFilter, ClipSummary};
 use crate::log;
 use crate::settings;
-use crate::store::{BinPreview, DupeScan, MachineTab, Store, UsageScan};
+use crate::store::{BinPreview, DupeScan, MachineTab, Store, TabId, UsageScan};
 use crate::win;
 
 /// Default font size used by layout regression tests.
@@ -190,6 +190,7 @@ pub(super) enum HydrateAction {
     Paste,
     Copy,
     Edit,
+    Favorite,
 }
 
 pub(super) struct Hydrated {
@@ -282,6 +283,7 @@ pub(super) enum Action {
     Copy,
     Edit,
     Pin,
+    Favorite,
     Delete,
     SelectAll,
     Help,
@@ -418,7 +420,7 @@ pub struct Desktop {
     tabs_generation: Option<u64>,
     /// Whether the boot worker was already sent to read the history.
     index_started: bool,
-    tab: Option<String>,
+    tab: TabId,
     chips: Chips,
     selected: BTreeSet<usize>,
     caret: usize,
@@ -581,7 +583,7 @@ impl Desktop {
             tabs: Vec::new(),
             tabs_generation: None,
             index_started: false,
-            tab: None,
+            tab: TabId::All,
             chips: Chips::default(),
             selected: BTreeSet::new(),
             caret: 0,
@@ -1007,7 +1009,7 @@ impl Desktop {
             self.tabs_generation = Some(generation);
         }
         if !self.tabs.iter().any(|tab| tab.id == self.tab) {
-            self.tab = None;
+            self.tab = TabId::All;
         }
 
         let chips = ChipFilter {
@@ -1019,9 +1021,17 @@ impl Desktop {
 
         // Bottom-up: the newest clip is the last row, the one next to the search
         // box, so this is the reverse of the ranking order the index hands out.
-        let mut items = self
-            .store
-            .query(self.tab.as_deref(), &self.query, &chips, MAX_RESULTS);
+        let mut items = match &self.tab {
+            TabId::Favorites => self
+                .store
+                .query_favorites(&self.query, &chips, MAX_RESULTS),
+            TabId::All => self
+                .store
+                .query(None, &self.query, &chips, MAX_RESULTS),
+            TabId::Machine(machine) => self
+                .store
+                .query(Some(machine.as_str()), &self.query, &chips, MAX_RESULTS),
+        };
         items.reverse();
         self.items = items;
         self.seen_query = self.query.clone();
@@ -1068,7 +1078,9 @@ impl Desktop {
 
         std::thread::spawn(move || {
             let payload = match action {
-                HydrateAction::Paste | HydrateAction::Edit => store.read_payload(&stems[0]),
+                HydrateAction::Paste | HydrateAction::Edit | HydrateAction::Favorite => {
+                    store.read_payload(&stems[0])
+                }
                 HydrateAction::Copy => joined_payload(&store, &stems),
             };
 
@@ -1351,6 +1363,24 @@ impl Desktop {
                 Some(_) => log::warn("edit is text-only; refusing a non-text payload"),
                 None => log::warn(&format!("nothing editable for {}", done.stems.join(", "))),
             },
+            HydrateAction::Favorite => match done.payload {
+                Some(payload) => {
+                    let source = done.stems.first().cloned().unwrap_or_default();
+                    match self.store.add_favorite(&source, &payload) {
+                        Ok(()) => {
+                            log::info(&format!("favorite added for {source}"));
+                            if self.popup_open {
+                                self.needs_refresh = true;
+                            }
+                        }
+                        Err(reason) => log::warn(&format!("favorite failed: {reason}")),
+                    }
+                }
+                None => log::warn(&format!(
+                    "nothing favoritable for {}",
+                    done.stems.join(", ")
+                )),
+            },
         }
     }
 
@@ -1417,6 +1447,59 @@ impl Desktop {
         }
     }
 
+    /// The star in a row: in history it snapshots the clip into the favorites
+    /// store (or removes the snapshot when it is already lit); in the favorites
+    /// tab it removes the favorite. A blob is hydrated off the UI thread first,
+    /// the same route paste and edit take.
+    fn toggle_favorite_row(&mut self, row: usize) {
+        let Some(summary) = self.items.get(row).cloned() else {
+            return;
+        };
+        let in_favorites = self.tab == TabId::Favorites;
+
+        if in_favorites || summary.favorited {
+            let removed = if in_favorites {
+                self.store.remove_favorites(std::slice::from_ref(&summary.stem))
+            } else {
+                self.store.unfavorite_history(&summary.stem)
+            };
+            if removed == 0 {
+                return;
+            }
+            self.refresh(false);
+            if self.items.is_empty() {
+                self.selected.clear();
+                self.caret = 0;
+                self.anchor = 0;
+            } else {
+                let next = row.min(self.items.len() - 1);
+                self.selected.clear();
+                self.selected.insert(next);
+                self.caret = next;
+                self.anchor = next;
+                self.scroll_to_caret = true;
+            }
+            return;
+        }
+
+        if summary.has_blob {
+            self.hydrate(HydrateAction::Favorite, vec![summary.stem]);
+            return;
+        }
+
+        let Some(payload) = self.store.read_payload(&summary.stem) else {
+            log::warn(&format!("nothing favoritable for {}", summary.stem));
+            return;
+        };
+        match self.store.add_favorite(&summary.stem, &payload) {
+            Ok(()) => {
+                log::info(&format!("favorite added for {}", summary.stem));
+                self.refresh(false);
+            }
+            Err(reason) => log::warn(&format!("favorite failed: {reason}")),
+        }
+    }
+
     fn selected_stems(&self) -> Vec<String> {
         // `selected` is a `BTreeSet`, so this is list order; a multi-copy joins
         // the clips oldest to newest, as the Win32 list did.
@@ -1428,6 +1511,11 @@ impl Desktop {
     }
 
     fn ask_delete(&mut self, ui: &mut Ui<'_>) {
+        if self.tab == TabId::Favorites {
+            self.remove_selected_favorites();
+            return;
+        }
+
         let mut stems = self.selected_stems();
         if stems.is_empty() {
             if let Some(item) = self.items.get(self.caret) {
@@ -1439,6 +1527,39 @@ impl Desktop {
         }
         self.delete_stems = stems;
         ui.open_dialog("delete");
+    }
+
+    /// Removes the selected favorites at once. Unstarring is reversible from
+    /// history while the original is still there, and the star itself toggles
+    /// immediately, so this needs no confirmation dialog.
+    fn remove_selected_favorites(&mut self) {
+        let mut stems = self.selected_stems();
+        if stems.is_empty() {
+            if let Some(item) = self.items.get(self.caret) {
+                stems.push(item.stem.clone());
+            }
+        }
+        if stems.is_empty() {
+            return;
+        }
+
+        let row = self.caret;
+        if self.store.remove_favorites(&stems) == 0 {
+            return;
+        }
+        self.refresh(false);
+        if self.items.is_empty() {
+            self.selected.clear();
+            self.caret = 0;
+            self.anchor = 0;
+        } else {
+            let next = row.min(self.items.len() - 1);
+            self.selected.clear();
+            self.selected.insert(next);
+            self.caret = next;
+            self.anchor = next;
+            self.scroll_to_caret = true;
+        }
     }
 
     fn apply_action(&mut self, action: Action, ui: &mut Ui<'_>) {
@@ -1515,6 +1636,10 @@ impl Desktop {
                 }
             }
             Action::Pin => self.toggle_pin(),
+            Action::Favorite => {
+                let row = self.menu_row.unwrap_or(self.caret);
+                self.toggle_favorite_row(row);
+            }
             Action::Delete => self.ask_delete(ui),
             Action::SelectAll => self.select_all(),
             Action::Help => ui.open_dialog("help"),

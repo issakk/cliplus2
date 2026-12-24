@@ -13,6 +13,11 @@
 //! * Pins are empty `<stem>.pin` markers in the folder that owns the clip.
 //!   An empty file has identical content on every machine, so two machines
 //!   creating the same marker cannot be seen as a conflict.
+//! * Favorites are independent snapshots in `<machine>/favorites/`: one
+//!   `favorites.db` per machine (same schema as a clip database) with `<stem>.bin`
+//!   siblings, so history deletion or cleanup cannot take them with it. Other
+//!   instances only read that folder; cross-machine removal leaves an empty
+//!   `<stem>.del` marker, exactly like the clip tombstones.
 //! * Re-copying what is already stored never writes a second row: the copy
 //!   already stored is re-dated to now, which is what puts it back at the top
 //!   of the list. A copy inside another instance's live month cannot be
@@ -50,6 +55,11 @@ pub const HIDDEN_SUFFIX: &str = ".del";
 /// Matched exactly rather than by extension, so an unrelated `.db` that happens
 /// to sit in the synced folder is never opened as a clip store.
 const DB_NAME: &str = "clips.db";
+
+/// Favorites live in their own folder inside each machine's shard, with their own
+/// database so the clip walk never mistakes them for a month bucket.
+const FAVORITES_DIR: &str = "favorites";
+const FAVORITES_DB_NAME: &str = "favorites.db";
 
 const DB_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS clips (
@@ -92,11 +102,19 @@ const QUEUE_MAX: usize = 32;
 /// number in the log, "it feels slow" cannot be answered.
 const SLOW_QUERY_MS: u128 = 5;
 
-/// One tab of the instance strip: which machine's clips the list shows, and
-/// what to call it. `id` is `None` for the tab that shows everything.
+/// Which view a tab of the strip opens: all history, the favorites collection,
+/// or one machine's history.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TabId {
+    All,
+    Favorites,
+    Machine(String),
+}
+
+/// One tab of the instance strip: which view the list shows, and what to call it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MachineTab {
-    pub id: Option<String>,
+    pub id: TabId,
     pub label: String,
 }
 
@@ -220,6 +238,13 @@ pub struct UsageScan {
 pub struct Store {
     settings: Settings,
     index: Mutex<Index>,
+    /// Snapshot copies of favorites, merged from every machine's `favorites.db`.
+    /// Kept apart from `index` so history queries, cleanup and retention never
+    /// see them and favorites survive whatever happens to the original clip.
+    favorites: Mutex<Index>,
+    /// `(len, mtime)` of each favorites database already read — the same stamp
+    /// idea as `loaded`, for the separate index.
+    favorites_loaded: Mutex<HashMap<PathBuf, (u64, i64)>>,
     queue: Mutex<Vec<(ClipPayload, ClipContext)>>,
     signal: Condvar,
     /// Set by `shutdown`: the writer stops at the top of its loop instead of
@@ -278,6 +303,8 @@ impl Store {
         Store {
             settings,
             index: Mutex::new(Index::default()),
+            favorites: Mutex::new(Index::default()),
+            favorites_loaded: Mutex::new(HashMap::new()),
             queue: Mutex::new(Vec::new()),
             signal: Condvar::new(),
             stopping: AtomicBool::new(false),
@@ -593,12 +620,18 @@ impl Store {
     ) -> Vec<ClipSummary> {
         let started = Instant::now();
         let needle = filter.trim().to_ascii_lowercase();
+        // Read the favorite hashes first and release that lock before taking the
+        // history index: no caller ever holds both locks at once.
+        let favorite_hashes = {
+            let favorites = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            favorites.visible_hashes()
+        };
         let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
 
         let rows = if needle.is_empty() {
-            index.query(machine, None, chips, limit)
+            index.query_with_favorites(machine, None, chips, limit, &favorite_hashes)
         } else {
-            index.query(machine, Some(&needle), chips, limit)
+            index.query_with_favorites(machine, Some(&needle), chips, limit, &favorite_hashes)
         };
 
         // This runs on the window thread once per keystroke, so only the slow ones
@@ -608,6 +641,40 @@ impl Store {
         if elapsed.as_millis() >= SLOW_QUERY_MS {
             log::info(&format!(
                 "query '{needle}' -> {} row(s) in {}ms",
+                rows.len(),
+                elapsed.as_millis()
+            ));
+        }
+
+        rows
+    }
+
+    /// One favorites-tab query: every machine's snapshots, newest saved first.
+    /// The same search terms and kind/time filters as history apply, while the
+    /// machine tabs do not (the favorites tab is its own view across machines).
+    pub fn query_favorites(
+        &self,
+        filter: &str,
+        chips: &ChipFilter,
+        limit: usize,
+    ) -> Vec<ClipSummary> {
+        let started = Instant::now();
+        let needle = filter.trim().to_ascii_lowercase();
+        let index = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rows = if needle.is_empty() {
+            index.query(None, None, chips, limit)
+        } else {
+            index.query(None, Some(&needle), chips, limit)
+        };
+        // Every row in this view is a favorite; the star button starts lit.
+        for row in &mut rows {
+            row.favorited = true;
+        }
+
+        let elapsed = started.elapsed();
+        if elapsed.as_millis() >= SLOW_QUERY_MS {
+            log::info(&format!(
+                "favorites query '{needle}' -> {} row(s) in {}ms",
                 rows.len(),
                 elapsed.as_millis()
             ));
@@ -637,10 +704,14 @@ impl Store {
     }
 
     fn tabs_of(&self, ids: Vec<(String, i64)>) -> Vec<MachineTab> {
-        let mut tabs = Vec::with_capacity(ids.len() + 1);
+        let mut tabs = Vec::with_capacity(ids.len() + 2);
         tabs.push(MachineTab {
-            id: None,
+            id: TabId::All,
             label: "全部".to_string(),
+        });
+        tabs.push(MachineTab {
+            id: TabId::Favorites,
+            label: "收藏".to_string(),
         });
 
         for (id, _) in ids {
@@ -659,7 +730,7 @@ impl Store {
             };
 
             tabs.push(MachineTab {
-                id: Some(id),
+                id: TabId::Machine(id),
                 label,
             });
         }
@@ -668,17 +739,32 @@ impl Store {
     }
 
     /// Hydrates a clip for paste-back. Touches disk only when it has a blob.
+    /// Looks in history first, then favorites, because both tabs' rows route
+    /// through this one payload reader and the stems are globally unique.
     pub fn read_payload(&self, stem: &str) -> Option<ClipPayload> {
-        let (kind, text, has_blob, blob_path) = {
+        let source = {
             let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
-            let item = index.find(stem)?;
-            (
-                item.kind,
-                item.text.clone(),
-                item.has_blob,
-                item.blob_path.clone(),
-            )
-        };
+            index.find(stem).map(|item| {
+                (
+                    item.kind,
+                    item.text.clone(),
+                    item.has_blob,
+                    item.blob_path.clone(),
+                )
+            })
+        }
+        .or_else(|| {
+            let index = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            index.find(stem).map(|item| {
+                (
+                    item.kind,
+                    item.text.clone(),
+                    item.has_blob,
+                    item.blob_path.clone(),
+                )
+            })
+        })?;
+        let (kind, text, has_blob, blob_path) = source;
 
         match kind {
             ClipKind::Image => {
@@ -743,7 +829,16 @@ impl Store {
         let mut pinned = HashSet::new();
         let mut hidden = HashSet::new();
         let mut live: HashSet<PathBuf> = HashSet::new();
-        self.walk(&root, &mut pinned, &mut hidden, &mut live);
+        let mut fav_hidden = HashSet::new();
+        let mut fav_live: HashSet<PathBuf> = HashSet::new();
+        self.walk(
+            &root,
+            &mut pinned,
+            &mut hidden,
+            &mut live,
+            &mut fav_hidden,
+            &mut fav_live,
+        );
 
         let (clips, pinned_count, hidden_count, dropped) = {
             let mut index = self.index.lock().unwrap_or_else(|p| p.into_inner());
@@ -755,20 +850,31 @@ impl Store {
             (index.len(), pinned.len(), hidden.len(), dropped)
         };
 
+        let (favorites, fav_hidden_count, fav_dropped) = {
+            let mut index = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            index.apply_hidden_state(&fav_hidden);
+            let dropped = index.retain_dbs(&fav_live);
+            (index.len(), fav_hidden.len(), dropped)
+        };
+
         // Stamps for the databases that went ride along, so a folder that
         // comes back is read fresh instead of matching a stale stamp.
         self.loaded
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|path, _| live.contains(path));
+        self.favorites_loaded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|path, _| fav_live.contains(path));
         self.unreadable
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|path, _| live.contains(path));
         self.last_scan.store(crate::settings::now_ms(), Ordering::SeqCst);
         log::info(&format!(
-            "rescan: {clips} clip(s) indexed, {pinned_count} pinned, {hidden_count} hidden, \
-             {dropped} dropped in {}ms",
+            "rescan: {clips} clip(s) indexed, {favorites} favorite(s), {pinned_count} pinned, \
+             {hidden_count}+{fav_hidden_count} hidden, {dropped}+{fav_dropped} dropped in {}ms",
             started.elapsed().as_millis()
         ));
     }
@@ -777,6 +883,56 @@ impl Store {
         &self,
         directory: &Path,
         pinned: &mut HashSet<String>,
+        hidden: &mut HashSet<String>,
+        live: &mut HashSet<PathBuf>,
+        fav_hidden: &mut HashSet<String>,
+        fav_live: &mut HashSet<PathBuf>,
+    ) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+
+            if file_type.is_dir() {
+                if name == FAVORITES_DIR {
+                    self.walk_favorites(&path, fav_hidden, fav_live);
+                } else {
+                    self.walk(&path, pinned, hidden, live, fav_hidden, fav_live);
+                }
+                continue;
+            }
+
+            if name == DB_NAME {
+                live.insert(path.clone());
+                self.refresh_db(&path, false);
+            } else if name.ends_with(PIN_SUFFIX) {
+                let stem = stem_of(&path, PIN_SUFFIX);
+                if !stem.is_empty() {
+                    pinned.insert(stem);
+                }
+            } else if name.ends_with(HIDDEN_SUFFIX) {
+                let stem = stem_of(&path, HIDDEN_SUFFIX);
+                if !stem.is_empty() {
+                    hidden.insert(stem);
+                }
+            }
+        }
+    }
+
+    /// One favorites folder: its database is loaded, and the same `.del` markers
+    /// used for clips hide favorites other machines have tombstoned.
+    fn walk_favorites(
+        &self,
+        directory: &Path,
         hidden: &mut HashSet<String>,
         live: &mut HashSet<PathBuf>,
     ) {
@@ -789,25 +945,17 @@ impl Store {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-
             if file_type.is_dir() {
-                self.walk(&path, pinned, hidden, live);
                 continue;
             }
 
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(name) => name,
-                None => continue,
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
             };
 
-            if name == DB_NAME {
+            if name == FAVORITES_DB_NAME {
                 live.insert(path.clone());
-                self.refresh_db(&path, false);
-            } else if name.ends_with(PIN_SUFFIX) {
-                let stem = stem_of(&path, PIN_SUFFIX);
-                if !stem.is_empty() {
-                    pinned.insert(stem);
-                }
+                self.refresh_favorites_db(&path);
             } else if name.ends_with(HIDDEN_SUFFIX) {
                 let stem = stem_of(&path, HIDDEN_SUFFIX);
                 if !stem.is_empty() {
@@ -935,6 +1083,96 @@ impl Store {
         }
     }
 
+    /// Reads one machine's favorites database into the favorites index. Same
+    /// schema and same read-first-forget-second order as `load_db`, minus the
+    /// pins: a favorite is removed by unstarring, not pinned.
+    fn load_favorites_db(&self, path: &Path) -> Result<usize, String> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| err.to_string())?;
+        let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
+
+        let mut statement = conn.prepare(SELECT_ROWS).map_err(|err| err.to_string())?;
+        let rows = statement
+            .query_map([], Row::read)
+            .map_err(|err| err.to_string())?;
+
+        let now_year = crate::settings::current_year();
+        let mut items = Vec::new();
+        for row in rows {
+            let row = row.map_err(|err| err.to_string())?;
+            let record = ClipRecord {
+                id: row.stem.clone(),
+                at: row.at,
+                machine: row.machine,
+                kind: row.kind,
+                hash: row.hash,
+                text: row.text,
+                length: row.length,
+                blob: row.blob,
+                app: row.app.unwrap_or_default(),
+                title: row.title.unwrap_or_default(),
+            };
+
+            items.push(ClipItem::from_record(
+                &record,
+                path.to_path_buf(),
+                row.stem,
+                false,
+                &self.settings.machine_id,
+                now_year,
+            ));
+        }
+
+        drop(statement);
+
+        let count = items.len();
+        let mut index = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+        index.forget_db(path);
+        index.insert_many(items);
+        Ok(count)
+    }
+
+    /// Re-reads one favorites database when its file moved.
+    fn refresh_favorites_db(&self, path: &Path) {
+        let Some(stamp) = stamp_of(path) else {
+            return;
+        };
+
+        {
+            let loaded = self
+                .favorites_loaded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if loaded.get(path) == Some(&stamp) {
+                return;
+            }
+        }
+
+        let started = Instant::now();
+        match self.load_favorites_db(path) {
+            Ok(count) => {
+                self.favorites_loaded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(path.to_path_buf(), stamp);
+                log::info(&format!(
+                    "{}: {count} favorite(s) in {}ms",
+                    path.display(),
+                    started.elapsed().as_millis()
+                ));
+            }
+            Err(err) => {
+                log::warn(&format!(
+                    "{} unreadable, keeping the previous favorites: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
     /// Records how a database read went. A read that works clears the entry, so
     /// what the map holds is exactly the set of databases that are on disk and
     /// cannot be opened right now — the state a sync client leaves a file in
@@ -1011,6 +1249,201 @@ impl Store {
             if pinned { "pinned" } else { "unpinned" }
         ));
         true
+    }
+
+    // ---------------------------------------------------------------- favorites
+
+    /// Saves an independent snapshot of `source_stem`'s content into this
+    /// machine's favorites shard. The copy gets its own stem and saved time, an
+    /// own `.bin` when it is an image or over-long text, and keeps the source's
+    /// hash/app/title. Deleting, editing or cleaning the history row afterwards
+    /// cannot touch it.
+    pub fn add_favorite(&self, source_stem: &str, payload: &ClipPayload) -> Result<(), String> {
+        let (hash, app, title) = {
+            let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            let item = index.find(source_stem).ok_or_else(|| {
+                format!("source clip {source_stem} is no longer in history")
+            })?;
+            (item.hash.clone(), item.source_app().to_string(), item.source_title().to_string())
+        };
+
+        {
+            let favorites = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            if favorites.visible_has_hash(&hash) {
+                log::info(&format!("{source_stem} is already in favorites"));
+                return Ok(());
+            }
+        }
+
+        let now = settings::now_ms();
+        let stem = format!("f{}", settings::unique_stem(now));
+        let folder = self.settings.history_root().join(FAVORITES_DIR);
+        fs::create_dir_all(&folder)
+            .map_err(|err| format!("create_dir_all {}: {err}", folder.display()))?;
+
+        let body = payload.body();
+        let (inline, blob_name) = plan_payload(payload, &stem, &self.settings);
+        if let Some(name) = &blob_name {
+            write_blob(&folder.join(name), &body)?;
+        }
+
+        let record = ClipRecord {
+            id: stem.clone(),
+            at: now,
+            machine: self.settings.machine_id.clone(),
+            kind: payload.kind().name().to_string(),
+            hash,
+            text: inline,
+            length: body.len() as i64,
+            blob: blob_name,
+            app,
+            title,
+        };
+        let db_path = folder.join(FAVORITES_DB_NAME);
+        insert_row(&db_path, &record)?;
+
+        let item = ClipItem::from_record(
+            &record,
+            db_path.clone(),
+            stem.clone(),
+            false,
+            &self.settings.machine_id,
+            settings::current_year(),
+        );
+        self.favorites
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(item);
+        if let Some(stamp) = stamp_of(&db_path) {
+            self.favorites_loaded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(db_path, stamp);
+        }
+
+        log::info(&format!("favorited {source_stem} as {stem}"));
+        Ok(())
+    }
+
+    /// Removes favorites by their own stems (the favorites tab's star/delete).
+    /// Every visible favorite sharing the content hash goes too, so duplicates
+    /// saved on two machines collapse on one unstar.
+    pub fn remove_favorites(&self, stems: &[String]) -> usize {
+        let items = {
+            let favorites = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            let mut hashes = HashSet::new();
+            for stem in stems {
+                if favorites.is_hidden(stem) {
+                    continue;
+                }
+                if let Some(item) = favorites.find(stem) {
+                    hashes.insert(item.hash.clone());
+                }
+            }
+            if hashes.is_empty() {
+                return 0;
+            }
+            favorites
+                .visible_items()
+                .into_iter()
+                .filter(|item| hashes.contains(&item.hash))
+                .collect::<Vec<_>>()
+        };
+        self.remove_favorite_items(items)
+    }
+
+    /// Removes favorites matching a history row's content hash; the star in a
+    /// history tab calls this when the row is already favorited. History and
+    /// favorite rows have different stems, so the hash is the link between them.
+    pub fn unfavorite_history(&self, history_stem: &str) -> usize {
+        let hash = {
+            let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+            match index.find(history_stem) {
+                Some(item) => item.hash.clone(),
+                None => return 0,
+            }
+        };
+
+        let items = {
+            let favorites = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            favorites
+                .visible_items()
+                .into_iter()
+                .filter(|item| item.hash == hash)
+                .collect::<Vec<_>>()
+        };
+        self.remove_favorite_items(items)
+    }
+
+    /// Owned favorites are deleted at once; another machine's favorites only get
+    /// an empty `<stem>.del` tombstone in their folder, exactly like clips. That
+    /// machine reaps the row on its next rescan, and every machine hides it as
+    /// soon as the marker is there.
+    fn remove_favorite_items(&self, items: Vec<ClipItem>) -> usize {
+        if items.is_empty() {
+            return 0;
+        }
+
+        let (local, remote): (Vec<ClipItem>, Vec<ClipItem>) = items
+            .into_iter()
+            .partition(|item| item.machine == self.settings.machine_id);
+
+        let removed_local = if local.is_empty() {
+            Vec::new()
+        } else {
+            let removed = delete_clips(&local);
+            let stems: HashSet<String> = removed.iter().map(|item| item.stem.clone()).collect();
+            if !stems.is_empty() {
+                self.favorites
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .forget_many(&stems);
+            }
+            removed
+        };
+
+        let mut hidden = HashSet::new();
+        for item in &remote {
+            if write_marker(item) {
+                hidden.insert(item.stem.clone());
+            }
+        }
+        if !hidden.is_empty() {
+            self.favorites
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .hide_many(&hidden);
+        }
+
+        let removed = removed_local.len() + hidden.len();
+        log::info(&format!("removed {removed} favorite(s)"));
+        removed
+    }
+
+    /// Carries out favorite tombstones another machine left in our own favorites
+    /// folder, the same duty `reap_hidden` does for history clips.
+    pub fn reap_hidden_favorites(&self) {
+        let doomed = {
+            let favorites = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+            favorites.hidden_clips(&self.settings.machine_id)
+        };
+        if doomed.is_empty() {
+            return;
+        }
+
+        let removed = delete_clips(&doomed);
+        let stems: HashSet<String> = removed.iter().map(|item| item.stem.clone()).collect();
+        if !stems.is_empty() {
+            self.favorites
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_many(&stems);
+        }
+
+        log::info(&format!(
+            "reaped {} tombstoned favorite(s) of our own",
+            removed.len()
+        ));
     }
 
     // ----------------------------------------------------------------- retention
@@ -1501,6 +1934,13 @@ impl Store {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
+                // Favorites live in their own database/blob layout and the
+                // overview's orphan check is about clip blobs; leave the folder
+                // out of the history tally rather than reporting its `.bin`s as
+                // orphans.
+                if !machine.is_empty() && name == FAVORITES_DIR {
+                    continue;
+                }
                 let nested = if machine.is_empty() {
                     name.to_string()
                 } else {
@@ -1677,6 +2117,20 @@ impl Store {
     pub fn on_path_changed(&self, path: &Path) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
+        if in_favorites_folder(path) {
+            if name == FAVORITES_DB_NAME {
+                self.refresh_favorites_db(path);
+            } else if name.ends_with(HIDDEN_SUFFIX) {
+                let stem = stem_of(path, HIDDEN_SUFFIX);
+                let exists = path.exists();
+                self.favorites
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set_hidden(&stem, exists);
+            }
+            return;
+        }
+
         if name == DB_NAME {
             self.refresh_db(path, true);
         } else if name == settings::MACHINE_NAME_FILE {
@@ -1704,6 +2158,27 @@ impl Store {
 
     pub fn on_path_removed(&self, path: &Path) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        if in_favorites_folder(path) {
+            if name == FAVORITES_DB_NAME {
+                self.favorites
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .forget_db(path);
+                self.favorites_loaded
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(path);
+                log::info(&format!("favorites database removed: {}", path.display()));
+            } else if name.ends_with(HIDDEN_SUFFIX) {
+                let stem = stem_of(path, HIDDEN_SUFFIX);
+                self.favorites
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set_hidden(&stem, false);
+            }
+            return;
+        }
 
         if name == DB_NAME {
             self.index
@@ -1793,6 +2268,7 @@ impl Store {
             // in one of our own folders is ours to carry out, and the walk above has
             // just brought the set up to date.
             self.reap_hidden();
+            self.reap_hidden_favorites();
         }
     }
 
@@ -2223,6 +2699,14 @@ fn stem_of(path: &Path, suffix: &str) -> String {
         Some(stem) => stem.to_string(),
         None => String::new(),
     }
+}
+
+/// Whether a path sits directly in one machine's favorites folder (`<machine>/favorites/`).
+fn in_favorites_folder(path: &Path) -> bool {
+    path.parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some(FAVORITES_DIR)
 }
 
 fn remove_file(path: &Path) {
@@ -3226,7 +3710,7 @@ mod tests {
 
         // The strip is rebuilt once, then left alone while nothing changes.
         let (generation, tabs) = store.machines_since(None).expect("a first answer");
-        assert_eq!(tabs.len(), 2, "全部 + 本机");
+        assert_eq!(tabs.len(), 3, "全部 + 收藏 + 本机");
         assert!(store.machines_since(Some(generation)).is_none());
 
         // Another instance's history moves it again.
@@ -3238,7 +3722,7 @@ mod tests {
         store.rescan();
         let (next, tabs) = store.machines_since(Some(generation)).expect("a new answer");
         assert_ne!(next, generation);
-        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs.len(), 4);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3268,6 +3752,150 @@ mod tests {
         store.rescan();
         store.mark_ready();
         assert_eq!(store.query(None, "", &ChipFilter::default(), 10).len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A favorite is an independent snapshot: keeping it marks the history row's
+    /// star by content hash, unstarring from history removes it, and deleting the
+    /// history row afterwards leaves the favorite and its payload alone.
+    #[test]
+    fn favorites_are_independent_snapshots_and_mark_history_rows() {
+        let now = settings::now_ms();
+        let (store, dir) = cleanup_store("favorite-snapshot");
+        plant(
+            &dir,
+            "mach1",
+            &clip_row("s1", now - DAY, "mach1", "text", "h11", None),
+        );
+        store.rescan();
+
+        let history = store.query(None, "", &ChipFilter::default(), 10);
+        assert_eq!(history.len(), 1);
+        assert!(!history[0].favorited);
+
+        let payload = store.read_payload("s1").expect("history payload");
+        store.add_favorite("s1", &payload).unwrap();
+        // A second add of the same content is a no-op, not a duplicate row.
+        store.add_favorite("s1", &payload).unwrap();
+
+        let history = store.query(None, "", &ChipFilter::default(), 10);
+        assert!(history[0].favorited);
+        let favorites = store.query_favorites("", &ChipFilter::default(), 10);
+        assert_eq!(favorites.len(), 1);
+        assert!(favorites[0].favorited);
+
+        // Unstarring from the history row works by content hash across stems.
+        assert_eq!(store.unfavorite_history("s1"), 1);
+        assert!(store.query_favorites("", &ChipFilter::default(), 10).is_empty());
+        assert!(!store.query(None, "", &ChipFilter::default(), 10)[0].favorited);
+
+        store.add_favorite("s1", &payload).unwrap();
+        let favorites = store.query_favorites("", &ChipFilter::default(), 10);
+        let favorite_stem = favorites[0].stem.clone();
+
+        // Deleting the history row leaves the snapshot and its payload intact.
+        assert_eq!(store.delete_selected(&["s1".to_string()]), (1, 0));
+        assert!(store.query(None, "", &ChipFilter::default(), 10).is_empty());
+        assert_eq!(store.query_favorites("", &ChipFilter::default(), 10).len(), 1);
+        match store.read_payload(&favorite_stem) {
+            Some(ClipPayload::Text(text)) => assert_eq!(text, "clip s1"),
+            other => panic!("expected the favorite text, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Images keep their bytes in the favorite's own `.bin`; removing the
+    /// favorite takes its copy with it and leaves history alone. The usage scan
+    /// must not report that favorite blob as an orphan.
+    #[test]
+    fn favorites_copy_blobs_and_remove_them() {
+        let now = settings::now_ms();
+        let (store, dir) = cleanup_store("favorite-blob");
+        plant(
+            &dir,
+            "mach1",
+            &clip_row("img1", now - DAY, "mach1", "image", "h22", Some("img1.bin")),
+        );
+        store.rescan();
+
+        let payload = store.read_payload("img1").expect("image payload");
+        assert!(matches!(payload, ClipPayload::Image(_)));
+        store.add_favorite("img1", &payload).unwrap();
+
+        let favorites = store.query_favorites("", &ChipFilter::default(), 10);
+        assert_eq!(favorites.len(), 1);
+        let favorite_stem = favorites[0].stem.clone();
+        let favorite_blob = dir
+            .join("sync")
+            .join("mach1")
+            .join(FAVORITES_DIR)
+            .join(format!("{favorite_stem}.bin"));
+        assert!(favorite_blob.is_file());
+        assert!(matches!(
+            store.read_payload(&favorite_stem),
+            Some(ClipPayload::Image(_))
+        ));
+
+        let scan = store.scan_usage();
+        let mine = scan
+            .machines
+            .iter()
+            .find(|machine| machine.machine == "mach1")
+            .expect("our machine");
+        assert_eq!(mine.orphan_blobs, 0, "favorite blobs are not orphans");
+
+        assert_eq!(store.remove_favorites(std::slice::from_ref(&favorite_stem)), 1);
+        assert!(store
+            .query_favorites("", &ChipFilter::default(), 10)
+            .is_empty());
+        assert!(!favorite_blob.exists());
+        assert!(!store
+            .query(None, "", &ChipFilter::default(), 10)
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another machine's favorite is read from its own folder for the merged
+    /// list; removing it here leaves a tombstone beside its row instead of
+    /// writing that machine's database, and only the owner reaps the row.
+    #[test]
+    fn removing_a_remote_favorite_leaves_a_tombstone_for_its_owner() {
+        let now = settings::now_ms();
+        let (store, dir) = cleanup_store("favorite-tombstone");
+        let favorites_folder = dir.join("sync").join("mach2").join(FAVORITES_DIR);
+        fs::create_dir_all(&favorites_folder).unwrap();
+        let db_path = favorites_folder.join(FAVORITES_DB_NAME);
+        let mut remote = clip_row("fremote", now - DAY, "mach2", "text", "h33", None);
+        remote.text = Some("remote favorite".to_string());
+        insert_row(&db_path, &remote).unwrap();
+
+        plant(
+            &dir,
+            "mach1",
+            &clip_row("h1", now, "mach1", "text", "h33", None),
+        );
+        store.rescan();
+        assert_eq!(store.query_favorites("", &ChipFilter::default(), 10).len(), 1);
+        assert!(store.query(None, "", &ChipFilter::default(), 10)[0].favorited);
+
+        assert_eq!(store.remove_favorites(&["fremote".to_string()]), 1);
+        assert!(store.query_favorites("", &ChipFilter::default(), 10).is_empty());
+        let marker = favorites_folder.join("fremote.del");
+        assert!(marker.is_file());
+        assert_eq!(read_all(&db_path).len(), 1);
+        store.reap_hidden_favorites();
+        assert_eq!(read_all(&db_path).len(), 1, "not ours to reap");
+
+        let mut owner_settings = Settings::default();
+        owner_settings.sync_root = dir.join("sync");
+        owner_settings.machine_id = "mach2".to_string();
+        let owner = Store::new(owner_settings);
+        owner.reap_hidden_favorites();
+        assert!(read_all(&db_path).is_empty());
+        assert!(!marker.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

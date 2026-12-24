@@ -10,6 +10,7 @@ use super::{
 };
 use crate::clip::ClipKind;
 use crate::log;
+use crate::store::TabId;
 
 impl Desktop {
     pub(super) fn popup_ui(&mut self, ui: &mut Ui<'_>) {
@@ -210,8 +211,10 @@ impl Desktop {
         }
 
         let (accent, muted, warning) = (theme.accent, theme.muted, theme.warning);
+        let in_favorites = self.tab == TabId::Favorites;
+        let favorite_empty = in_favorites && self.query.trim().is_empty();
 
-        let tab_options: Vec<(Option<String>, String)> = self
+        let tab_options: Vec<(TabId, String)> = self
             .tabs
             .iter()
             .map(|tab| (tab.id.clone(), tab.label.clone()))
@@ -220,6 +223,7 @@ impl Desktop {
         let mut hovered = None;
         let mut right_clicked = None;
         let mut double_clicked = None;
+        let mut favorite_row: Option<usize> = None;
         let mut tab_changed = false;
         let mut tab_clicked = false;
         let mut filter_changed = false;
@@ -253,10 +257,15 @@ impl Desktop {
             .drag_window()
             .children(|ui| {
                 if items.is_empty() {
+                    let (empty_title, empty_desc) = if favorite_empty {
+                        ("还没有收藏", "在历史记录里点右侧星标，把内容存进收藏")
+                    } else {
+                        (HINT_WHEN_EMPTY, "换个关键词，或复制一些内容")
+                    };
                     ui.column().w_fill().h(list_height).children(|ui| {
                         let empty = ui
-                            .empty(HINT_WHEN_EMPTY)
-                            .description("换个关键词，或复制一些内容");
+                            .empty(empty_title)
+                            .description(empty_desc);
                         if list_height
                             >= theme.spacing * 10.0
                                 + 40.0
@@ -333,10 +342,8 @@ impl Desktop {
                                                 &data.preview,
                                                 &data.preview_hits,
                                                 false,
-                                                data.pinned,
                                                 warning,
                                                 theme.warning_foreground,
-                                                accent,
                                             );
                                         }
                                         text_runs(
@@ -344,12 +351,37 @@ impl Desktop {
                                             &data.meta,
                                             &data.meta_hits,
                                             true,
-                                            false,
                                             warning,
                                             theme.warning_foreground,
-                                            accent,
                                         );
                                     });
+
+                                    if data.pinned {
+                                        ui.icon(IconName::Pin)
+                                            .size(theme.font_size_sm + 2.0)
+                                            .text_color(warning)
+                                            .tooltip("已固定");
+                                    }
+                                    let star_clicked = if data.favorited {
+                                        ui.button("取消收藏")
+                                            .icon(IconName::Star)
+                                            .link()
+                                            .icon_only()
+                                            .small()
+                                            .tooltip("取消收藏")
+                                            .clicked()
+                                    } else {
+                                        ui.button("收藏")
+                                            .icon(IconName::Star)
+                                            .ghost()
+                                            .icon_only()
+                                            .small()
+                                            .tooltip("收藏")
+                                            .clicked()
+                                    };
+                                    if star_clicked {
+                                        favorite_row = Some(row);
+                                    }
                                 });
 
                             if response.hovered() {
@@ -385,45 +417,76 @@ impl Desktop {
                                         {
                                             action = Some(Action::Copy);
                                         }
-                                        if ui
-                                            .menu_item("编辑")
-                                            .icon(IconName::Edit)
-                                            .shortcut(Shortcut::command('e'))
-                                            .disabled(!editable)
-                                            .clicked()
-                                        {
-                                            action = Some(Action::Edit);
-                                        }
-                                        if ui
-                                            .menu_item(if pinned {
-                                                "取消固定"
-                                            } else {
-                                                "固定"
-                                            })
-                                            .icon(IconName::Pin)
-                                            .shortcut(Shortcut::command('p'))
-                                            .clicked()
-                                        {
-                                            action = Some(Action::Pin);
-                                        }
-                                        ui.menu_separator();
-                                        if ui
-                                            .menu_item("删除")
-                                            .icon(IconName::Trash)
-                                            .shortcut(Shortcut::new(Key::Delete))
-                                            .danger()
-                                            .clicked()
-                                        {
-                                            action = Some(Action::Delete);
-                                        }
-                                        ui.menu_separator();
-                                        if ui
-                                            .menu_item("全选")
-                                            .icon(IconName::List)
-                                            .shortcut(Shortcut::command('a'))
-                                            .clicked()
-                                        {
-                                            action = Some(Action::SelectAll);
+                                        if in_favorites {
+                                            if ui
+                                                .menu_item("移出收藏")
+                                                .icon(IconName::Star)
+                                                .shortcut(Shortcut::new(Key::Delete))
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Delete);
+                                            }
+                                            ui.menu_separator();
+                                            if ui
+                                                .menu_item("全选")
+                                                .icon(IconName::List)
+                                                .shortcut(Shortcut::command('a'))
+                                                .clicked()
+                                            {
+                                                action = Some(Action::SelectAll);
+                                            }
+                                        } else {
+                                            if ui
+                                                .menu_item("编辑")
+                                                .icon(IconName::Edit)
+                                                .shortcut(Shortcut::command('e'))
+                                                .disabled(!editable)
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Edit);
+                                            }
+                                            if ui
+                                                .menu_item(if pinned {
+                                                    "取消固定"
+                                                } else {
+                                                    "固定"
+                                                })
+                                                .icon(IconName::Pin)
+                                                .shortcut(Shortcut::command('p'))
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Pin);
+                                            }
+                                            if ui
+                                                .menu_item(if data.favorited {
+                                                    "取消收藏"
+                                                } else {
+                                                    "收藏"
+                                                })
+                                                .icon(IconName::Star)
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Favorite);
+                                            }
+                                            ui.menu_separator();
+                                            if ui
+                                                .menu_item("删除")
+                                                .icon(IconName::Trash)
+                                                .shortcut(Shortcut::new(Key::Delete))
+                                                .danger()
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Delete);
+                                            }
+                                            ui.menu_separator();
+                                            if ui
+                                                .menu_item("全选")
+                                                .icon(IconName::List)
+                                                .shortcut(Shortcut::command('a'))
+                                                .clicked()
+                                            {
+                                                action = Some(Action::SelectAll);
+                                            }
                                         }
                                     })
                                     .is_some();
@@ -842,8 +905,17 @@ impl Desktop {
             }
         }
 
+        if let Some(row) = favorite_row {
+            self.toggle_favorite_row(row);
+            self.menu_row = None;
+            ui.request_repaint();
+        }
+
         if let Some(action) = action {
-            let refocus_list = matches!(action, Action::Pin | Action::SelectAll);
+            let refocus_list = matches!(
+                action,
+                Action::Pin | Action::Favorite | Action::SelectAll
+            );
             self.apply_action(action, ui);
             self.menu_row = None;
             if !self.popup_open {
@@ -1074,24 +1146,16 @@ fn page_rows(visible: usize) -> isize {
 }
 
 /// One text line of a row, with the search hits marked in place. `meta` is the
-/// smaller second line; `pinned` prefixes the star the GDI row drew in its own
-/// column.
-#[allow(clippy::too_many_arguments)]
+/// smaller second line.
 fn text_runs(
     ui: &mut Ui<'_>,
     text: &str,
     hits: &[(usize, usize)],
     meta: bool,
-    pinned: bool,
     mark: Color,
     on_mark: Color,
-    accent: Color,
 ) {
     let paragraph = ui.rich_text::<()>(|t| {
-        if pinned {
-            t.text("★ ").text_color(accent);
-        }
-
         let mut last = 0;
         for &(start, end) in hits {
             if start < last
@@ -1267,6 +1331,7 @@ mod tests {
             preview: format!("clip {index}"),
             meta: format!("文本 · 12-01 12:00 · 本机 {index}"),
             pinned: false,
+            favorited: false,
             has_blob: false,
             kind: ClipKind::Text,
             preview_hits: Vec::new(),
@@ -1302,7 +1367,7 @@ mod tests {
         desktop.needs_refresh = false;
         desktop.scroll_to_end = true;
         desktop.tabs = vec![crate::store::MachineTab {
-            id: None,
+            id: crate::store::TabId::All,
             label: "全部".to_string(),
         }];
         desktop.caret = items.len().saturating_sub(1);
@@ -1546,7 +1611,7 @@ mod tests {
         let mut harness = harness_with((0..3).map(clip).collect());
         harness.desktop.query = "abcd".to_string();
         harness.desktop.tabs.push(crate::store::MachineTab {
-            id: Some("test".to_string()),
+            id: crate::store::TabId::Machine("test".to_string()),
             label: "本机".to_string(),
         });
         let (mut ctx, mut target) = surface(super::super::POPUP_WIDTH, super::super::POPUP_HEIGHT);
@@ -1556,7 +1621,10 @@ mod tests {
         frame(&mut harness, &mut ctx, &mut target);
         ctx.input.command = false;
         let tree = frame(&mut harness, &mut ctx, &mut target);
-        assert_eq!(harness.desktop.tab.as_deref(), Some("test"));
+        assert_eq!(
+            harness.desktop.tab,
+            crate::store::TabId::Machine("test".to_string())
+        );
         assert_eq!(harness.desktop.query, "abcd");
         assert!(!harness.desktop.popup_search_focus_pending);
         // Offscreen has no visible HWND, so the native refocus stays armed.

@@ -52,6 +52,9 @@ pub struct ClipSummary {
     pub preview: String,
     pub meta: String,
     pub pinned: bool,
+    /// Whether the same content is in the favorites collection (matched by
+    /// content hash, so a copy saved from this row lights the star here too).
+    pub favorited: bool,
     /// Whether part of the payload lives in a `.bin`: the popup reads those in
     /// the background rather than on the window thread, and this is how it
     /// tells them apart from the instant inline ones.
@@ -113,6 +116,16 @@ impl ClipItem {
         pin_path_for(&self.db_path, &self.stem)
     }
 
+    /// The source window fields, kept private so the painted meta line and the
+    /// searchable parts cannot drift; the favorites copy carries them along.
+    pub fn source_app(&self) -> &str {
+        &self.app
+    }
+
+    pub fn source_title(&self) -> &str {
+        &self.title
+    }
+
     /// The tombstone beside this clip, if one was left for it.
     pub fn hidden_path(&self) -> PathBuf {
         hidden_path_for(&self.db_path, &self.stem)
@@ -122,12 +135,14 @@ impl ClipItem {
         &self,
         preview_hits: Vec<(usize, usize)>,
         meta_hits: Vec<(usize, usize)>,
+        favorited: bool,
     ) -> ClipSummary {
         ClipSummary {
             stem: self.stem.clone(),
             preview: self.preview.clone(),
             meta: self.meta.clone(),
             pinned: self.pinned,
+            favorited,
             has_blob: self.has_blob,
             kind: self.kind,
             preview_hits,
@@ -596,6 +611,25 @@ impl Index {
         }
     }
 
+    /// The hashes of everything visible in this index. The history query marks
+    /// its rows against this set so the star in a row can say whether its content
+    /// is already in the favorites collection.
+    pub fn visible_hashes(&self) -> HashSet<String> {
+        self.items
+            .iter()
+            .filter(|item| !item.hash.is_empty() && !self.hidden.contains(&item.stem))
+            .map(|item| item.hash.clone())
+            .collect()
+    }
+
+    /// Whether any visible row carries this content hash. Used before saving a
+    /// snapshot so the same clip cannot pile up in the favorites list.
+    pub fn visible_has_hash(&self, hash: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.hash == hash && !self.hidden.contains(&item.stem))
+    }
+
     /// Pinned rows first, then newest first. One pass over the items rather than
     /// a pinned pass followed by a rest pass: with a needle that matches little
     /// or nothing the whole index is walked, and that walk happens on the popup's
@@ -618,6 +652,31 @@ impl Index {
         needle: Option<&str>,
         chips: &ChipFilter,
         limit: usize,
+    ) -> Vec<ClipSummary> {
+        self.query_marking(machine, needle, chips, limit, None)
+    }
+
+    /// The history-list query with every hit whose hash is in `favorite_hashes`
+    /// marked as favorited. Kept as its own entry point so the plain `query`
+    /// signature (and the tests that call it) stay about the history alone.
+    pub fn query_with_favorites(
+        &self,
+        machine: Option<&str>,
+        needle: Option<&str>,
+        chips: &ChipFilter,
+        limit: usize,
+        favorite_hashes: &HashSet<String>,
+    ) -> Vec<ClipSummary> {
+        self.query_marking(machine, needle, chips, limit, Some(favorite_hashes))
+    }
+
+    fn query_marking(
+        &self,
+        machine: Option<&str>,
+        needle: Option<&str>,
+        chips: &ChipFilter,
+        limit: usize,
+        favorite_hashes: Option<&HashSet<String>>,
     ) -> Vec<ClipSummary> {
         let terms = needle.map(parse_query).unwrap_or_default();
         let mut pinned: Vec<ClipSummary> = Vec::new();
@@ -654,15 +713,16 @@ impl Index {
                 hits_for(item, &terms, chips)
             };
 
+            let favorited = favorite_hashes.is_some_and(|set| set.contains(&item.hash));
             if item.pinned {
-                pinned.push(item.summary(preview_hits, meta_hits));
+                pinned.push(item.summary(preview_hits, meta_hits, favorited));
                 // The pinned half is full and nothing unpinned can come before
                 // it: the answer is complete even though the walk is not.
                 if pinned.len() >= limit {
                     return pinned;
                 }
             } else if pinned.len() + rest.len() < limit {
-                rest.push(item.summary(preview_hits, meta_hits));
+                rest.push(item.summary(preview_hits, meta_hits, favorited));
             }
         }
 
