@@ -282,7 +282,6 @@ pub(super) enum Action {
     Paste,
     Copy,
     Edit,
-    Pin,
     Favorite,
     Delete,
     SelectAll,
@@ -1430,23 +1429,6 @@ impl Desktop {
         self.scroll_to_caret = true;
     }
 
-    fn toggle_pin(&mut self) {
-        let Some(summary) = self.items.get(self.caret) else {
-            return;
-        };
-        let stem = summary.stem.clone();
-        let pinned = summary.pinned;
-
-        if !self.store.set_pinned(&stem, !pinned) {
-            return;
-        }
-
-        self.refresh(false);
-        if let Some(position) = self.items.iter().position(|item| item.stem == stem) {
-            self.select_row(position);
-        }
-    }
-
     /// The star in a row: in history it snapshots the clip into the favorites
     /// store (or removes the snapshot when it is already lit); in the favorites
     /// tab it removes the favorite. A blob is hydrated off the UI thread first,
@@ -1635,7 +1617,6 @@ impl Desktop {
                     log::warn(&format!("nothing editable for {}", summary.stem));
                 }
             }
-            Action::Pin => self.toggle_pin(),
             Action::Favorite => {
                 let row = self.menu_row.unwrap_or(self.caret);
                 self.toggle_favorite_row(row);

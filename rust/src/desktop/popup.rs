@@ -136,9 +136,6 @@ impl Desktop {
             // the keyboard. That is what the Win32 popup did too — Ctrl+C meant
             // the selected records even while its search box had the caret, and
             // Ctrl+A was the one that stayed with the text there.
-            if command_key(ui, 'p') {
-                action = Some(Action::Pin);
-            }
             if command_key(ui, 'c') {
                 action = Some(Action::Copy);
             }
@@ -356,12 +353,6 @@ impl Desktop {
                                         );
                                     });
 
-                                    if data.pinned {
-                                        ui.icon(IconName::Pin)
-                                            .size(theme.font_size_sm + 2.0)
-                                            .text_color(warning)
-                                            .tooltip("已固定");
-                                    }
                                     let star_clicked = if data.favorited {
                                         ui.button("取消收藏")
                                             .icon(IconName::Star)
@@ -397,7 +388,6 @@ impl Desktop {
                             }
                             if right_now || menu_row == Some(row) {
                                 let editable = store.can_edit(&data.stem);
-                                let pinned = data.pinned;
                                 let opened = ui
                                     .context_menu(&response)
                                     .children(|ui| {
@@ -444,18 +434,6 @@ impl Desktop {
                                                 .clicked()
                                             {
                                                 action = Some(Action::Edit);
-                                            }
-                                            if ui
-                                                .menu_item(if pinned {
-                                                    "取消固定"
-                                                } else {
-                                                    "固定"
-                                                })
-                                                .icon(IconName::Pin)
-                                                .shortcut(Shortcut::command('p'))
-                                                .clicked()
-                                            {
-                                                action = Some(Action::Pin);
                                             }
                                             if ui
                                                 .menu_item(if data.favorited {
@@ -912,10 +890,7 @@ impl Desktop {
         }
 
         if let Some(action) = action {
-            let refocus_list = matches!(
-                action,
-                Action::Pin | Action::Favorite | Action::SelectAll
-            );
+            let refocus_list = matches!(action, Action::Favorite | Action::SelectAll);
             self.apply_action(action, ui);
             self.menu_row = None;
             if !self.popup_open {
@@ -1330,7 +1305,6 @@ mod tests {
             stem: format!("stem-{index}"),
             preview: format!("clip {index}"),
             meta: format!("文本 · 12-01 12:00 · 本机 {index}"),
-            pinned: false,
             favorited: false,
             has_blob: false,
             kind: ClipKind::Text,

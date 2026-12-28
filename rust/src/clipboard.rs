@@ -607,7 +607,7 @@ fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    /// The capture worker's whole job, pinned end to end: a hand-built 32bpp
+    /// The capture worker's whole job, end to end: a hand-built 32bpp
     /// bottom-up DIB goes through `dib_to_png` and comes back as the same
     /// pixels, top-down. Getting the row order backwards is exactly the kind
     /// of mistake that looks fine on some screens and mirrored on others.

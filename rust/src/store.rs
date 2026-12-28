@@ -1,4 +1,4 @@
-//! Storage: capture queue, disk layout, index, pinning and retention.
+//! Storage: capture queue, disk layout, index, favorites and retention.
 //!
 //! * One database per machine per month: `<machine>/<yyyy-MM>/clips.db`, written
 //!   only by the machine it is named after. A sync client resolves the same file
@@ -10,9 +10,11 @@
 //! * Heavy payloads stay out of the database, as `<stem>.bin` siblings. A sync
 //!   client moves whole files: an image stored in a row would re-upload every
 //!   image of the month on every capture.
-//! * Pins are empty `<stem>.pin` markers in the folder that owns the clip.
-//!   An empty file has identical content on every machine, so two machines
-//!   creating the same marker cannot be seen as a conflict.
+//! * There is no pin any more: keeping a clip is the favorites snapshot below,
+//!   one concept instead of two. A `<stem>.pin` marker an older build left
+//!   beside a clip is migration input only — the rescan turns it into a
+//!   favorite and deletes it (see `migrate_legacy_pins`); nothing here creates
+//!   one.
 //! * Favorites are independent snapshots in `<machine>/favorites/`: one
 //!   `favorites.db` per machine (same schema as a clip database) with `<stem>.bin`
 //!   siblings, so history deletion or cleanup cannot take them with it. Other
@@ -45,11 +47,14 @@ use crate::index::{ChipFilter, ClipItem, ClipSummary, Index};
 use crate::log;
 use crate::settings::{self, Settings};
 
-pub const PIN_SUFFIX: &str = ".pin";
+/// The marker the removed pin feature left beside a clip. Read only by the
+/// migration in `migrate_legacy_pins`, which deletes it once the clip is in
+/// favorites; no code path creates one any more.
+const LEGACY_PIN_SUFFIX: &str = ".pin";
 const BIN_SUFFIX: &str = ".bin";
 /// The tombstone another instance leaves when it wants a clip gone but may not
-/// write the database that holds it. Empty, like the pin marker, so that the same
-/// file created on two machines is the same file.
+/// write the database that holds it. Empty, so that the same file created on
+/// two machines is the same file.
 pub const HIDDEN_SUFFIX: &str = ".del";
 
 /// Matched exactly rather than by extension, so an unrelated `.db` that happens
@@ -153,9 +158,6 @@ pub struct DupeScan {
     pub doomed: Vec<ClipItem>,
     /// Distinct texts that had more than one copy.
     pub groups: usize,
-    /// Groups in which a pinned copy exists — those groups keep their pin
-    /// beside the newest, so a cleanup can leave two copies of one text.
-    pub groups_with_pin: usize,
 }
 
 /// A `.bin` scan together with the words its scope was asked under, so the
@@ -557,7 +559,6 @@ impl Store {
             &record,
             db_path,
             stem,
-            false,
             &self.settings.machine_id,
             crate::settings::current_year(),
         );
@@ -573,8 +574,7 @@ impl Store {
     /// Puts an already-stored clip back at the top of the list: the row is
     /// re-dated to `now` and given the source window of the copy just made.
     /// The content columns do not move — the clip says what it always said,
-    /// and the hash keeps answering for it; the `.pin` beside it keeps working
-    /// because the file names never change.
+    /// and the hash keeps answering for it.
     ///
     /// Only rows this machine may write are re-dated, the same line the delete
     /// path draws (`deletable`): our own rows wherever they sit, and any row in
@@ -688,7 +688,7 @@ impl Store {
     ///
     /// Answers `None` when the index has not moved since `seen`, so the popup can
     /// keep the strip it has. The strip only changes when a clip arrives, a
-    /// database is loaded, or a pin or tombstone lands, and rebuilding it walked
+    /// database is loaded, or a tombstone lands, and rebuilding it walked
     /// the whole index — a second pass beside the query the same keystroke ran.
     pub fn machines_since(&self, seen: Option<u64>) -> Option<(u64, Vec<MachineTab>)> {
         let (generation, ids) = {
@@ -793,8 +793,9 @@ impl Store {
 
     // ---------------------------------------------------------------- indexing
 
-    /// Full folder walk: every database under the sync root, plus the pin and
-    /// tombstone markers beside them. Databases are stamped, so one that has
+    /// Full folder walk: every database under the sync root, plus the tombstone
+    /// markers beside them (and any legacy `.pin` markers, which the walk
+    /// collects for migration into favorites). Databases are stamped, so one that has
     /// not changed costs a `stat`. Databases the walk no longer sees leave the
     /// index — the backstop for a removal the watcher missed.
     pub fn rescan(&self) {
@@ -826,36 +827,50 @@ impl Store {
             Ok(_) => {}
         }
 
-        let mut pinned = HashSet::new();
+        let mut legacy_pins: Vec<PathBuf> = Vec::new();
         let mut hidden = HashSet::new();
         let mut live: HashSet<PathBuf> = HashSet::new();
         let mut fav_hidden = HashSet::new();
         let mut fav_live: HashSet<PathBuf> = HashSet::new();
         self.walk(
             &root,
-            &mut pinned,
+            &mut legacy_pins,
             &mut hidden,
             &mut live,
             &mut fav_hidden,
             &mut fav_live,
         );
 
-        let (clips, pinned_count, hidden_count, dropped) = {
+        let (clips, hidden_count, dropped) = {
             let mut index = self.index.lock().unwrap_or_else(|p| p.into_inner());
-            index.apply_pin_state(&pinned);
             index.apply_hidden_state(&hidden);
             // The walk just answered what exists; a database the index still
             // holds that is not in that answer has left the folder.
             let dropped = index.retain_dbs(&live);
-            (index.len(), pinned.len(), hidden.len(), dropped)
+            (index.len(), hidden.len(), dropped)
         };
 
-        let (favorites, fav_hidden_count, fav_dropped) = {
+        let (fav_hidden_count, fav_dropped) = {
             let mut index = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
             index.apply_hidden_state(&fav_hidden);
             let dropped = index.retain_dbs(&fav_live);
-            (index.len(), fav_hidden.len(), dropped)
+            (fav_hidden.len(), dropped)
         };
+
+        // Legacy pins migrate only now, with both indexes settled: whether a
+        // pinned clip is already a favorite is a question for the favorites
+        // index, and its payload is read through the history index. This runs
+        // on the rescan beat (boot worker, then the periodic loop), never on
+        // the window thread, so hydrating an image blob here costs the popup
+        // nothing.
+        let (migrated, pins_left) = self.migrate_legacy_pins(&legacy_pins);
+        // Recounted after migration, so the log line below says how many
+        // favorites there are now rather than before the pins landed in it.
+        let favorites = self
+            .favorites
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
 
         // Stamps for the databases that went ride along, so a folder that
         // comes back is read fresh instead of matching a stale stamp.
@@ -873,8 +888,9 @@ impl Store {
             .retain(|path, _| live.contains(path));
         self.last_scan.store(crate::settings::now_ms(), Ordering::SeqCst);
         log::info(&format!(
-            "rescan: {clips} clip(s) indexed, {favorites} favorite(s), {pinned_count} pinned, \
-             {hidden_count}+{fav_hidden_count} hidden, {dropped}+{fav_dropped} dropped in {}ms",
+            "rescan: {clips} clip(s) indexed, {favorites} favorite(s), \
+             {hidden_count}+{fav_hidden_count} hidden, {dropped}+{fav_dropped} dropped, \
+             {migrated} legacy pin(s) migrated, {pins_left} left in {}ms",
             started.elapsed().as_millis()
         ));
     }
@@ -882,7 +898,7 @@ impl Store {
     fn walk(
         &self,
         directory: &Path,
-        pinned: &mut HashSet<String>,
+        legacy_pins: &mut Vec<PathBuf>,
         hidden: &mut HashSet<String>,
         live: &mut HashSet<PathBuf>,
         fav_hidden: &mut HashSet<String>,
@@ -906,7 +922,7 @@ impl Store {
                 if name == FAVORITES_DIR {
                     self.walk_favorites(&path, fav_hidden, fav_live);
                 } else {
-                    self.walk(&path, pinned, hidden, live, fav_hidden, fav_live);
+                    self.walk(&path, legacy_pins, hidden, live, fav_hidden, fav_live);
                 }
                 continue;
             }
@@ -914,10 +930,12 @@ impl Store {
             if name == DB_NAME {
                 live.insert(path.clone());
                 self.refresh_db(&path, false);
-            } else if name.ends_with(PIN_SUFFIX) {
-                let stem = stem_of(&path, PIN_SUFFIX);
-                if !stem.is_empty() {
-                    pinned.insert(stem);
+            } else if name.ends_with(LEGACY_PIN_SUFFIX) {
+                // Not state any more, just a path to migrate once the walk is
+                // done — the marker's folder is where it has to be deleted
+                // from, so the path itself is what is collected.
+                if !stem_of(&path, LEGACY_PIN_SUFFIX).is_empty() {
+                    legacy_pins.push(path.clone());
                 }
             } else if name.ends_with(HIDDEN_SUFFIX) {
                 let stem = stem_of(&path, HIDDEN_SUFFIX);
@@ -983,12 +1001,6 @@ impl Store {
             .query_map([], Row::read)
             .map_err(|err| err.to_string())?;
 
-        let folder = path.parent().unwrap_or(Path::new(""));
-        // The markers are read once for the folder: a month is thousands of rows, and
-        // the per-row `exists()` this replaces was a syscall per row — on a synced
-        // folder, potentially a network one. A folder that cannot be listed falls
-        // back to asking about each row, which is what this did before.
-        let pins = pins_in(folder);
         let mut items = Vec::new();
 
         // Once for the whole database rather than once per row: every row's
@@ -996,10 +1008,6 @@ impl Store {
         let now_year = crate::settings::current_year();
         for row in rows {
             let row = row.map_err(|err| err.to_string())?;
-            let pinned = match &pins {
-                Some(pins) => pins.contains(&row.stem),
-                None => folder.join(format!("{}{PIN_SUFFIX}", row.stem)).exists(),
-            };
 
             let record = ClipRecord {
                 id: row.stem.clone(),
@@ -1018,7 +1026,6 @@ impl Store {
                 &record,
                 path.to_path_buf(),
                 row.stem,
-                pinned,
                 &self.settings.machine_id,
                 now_year,
             ));
@@ -1084,8 +1091,7 @@ impl Store {
     }
 
     /// Reads one machine's favorites database into the favorites index. Same
-    /// schema and same read-first-forget-second order as `load_db`, minus the
-    /// pins: a favorite is removed by unstarring, not pinned.
+    /// schema and same read-first-forget-second order as `load_db`.
     fn load_favorites_db(&self, path: &Path) -> Result<usize, String> {
         let conn = Connection::open_with_flags(
             path,
@@ -1120,7 +1126,6 @@ impl Store {
                 &record,
                 path.to_path_buf(),
                 row.stem,
-                false,
                 &self.settings.machine_id,
                 now_year,
             ));
@@ -1210,45 +1215,79 @@ impl Store {
         }
     }
 
-    // --------------------------------------------------------------------- pins
+    // ------------------------------------------------- legacy pin migration
 
-    /// Pins by writing an empty sibling marker, never by touching the clip.
+    /// Turns the `.pin` markers an older build left behind into favorites,
+    /// then deletes the markers. Pinning and favoriting were two answers to
+    /// "keep this one"; favorites won, and a clip somebody pinned must not
+    /// quietly become deletable just because the feature went away — so the
+    /// promise a pin made is re-made as a snapshot, which cleanup and
+    /// retention never touch.
     ///
-    /// The marker lives in the synced folder on purpose: pinning is most useful
-    /// for exactly the snippets you want on every machine, so it has to travel.
-    /// Two machines creating the same marker write identical (empty) content.
-    pub fn set_pinned(&self, stem: &str, pinned: bool) -> bool {
-        let pin_path = {
-            let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
-            match index.find(stem) {
-                Some(item) => item.pin_path(),
-                None => return false,
-            }
-        };
+    /// A marker is deleted only once its content is in favorites: already
+    /// there (matched by hash, the same link the star uses), or saved by
+    /// `add_favorite` just now. When the payload cannot be read yet — the
+    /// `.bin` has not synced down, or the row's database has not — the marker
+    /// stays and the next rescan tries again; deleting it then would be the
+    /// data loss this migration exists to prevent. An orphan marker whose
+    /// row is gone for good therefore stays too: from here "not synced yet"
+    /// and "gone" look the same, and keeping the marker is the safe side.
+    ///
+    /// Two machines migrating the same pin at once each save a snapshot in
+    /// their own favorites shard. That duplicate is acceptable: the star is
+    /// judged by content hash, and unstarring removes every copy of the hash
+    /// (`remove_favorites`), so it collapses on first use.
+    ///
+    /// Reports `(migrated, left)` for the rescan log line.
+    fn migrate_legacy_pins(&self, pin_paths: &[PathBuf]) -> (usize, usize) {
+        let mut migrated = 0;
+        let mut left = 0;
 
-        if pin_path.as_os_str().is_empty() {
-            return false;
+        for pin_path in pin_paths {
+            let stem = stem_of(pin_path, LEGACY_PIN_SUFFIX);
+
+            // The hash first, without touching the payload: a clip already in
+            // favorites needs no blob read to retire its marker, and a blob
+            // that has not synced yet must not block that.
+            let hash = {
+                let index = self.index.lock().unwrap_or_else(|p| p.into_inner());
+                index.find(&stem).map(|item| item.hash.clone())
+            };
+            let Some(hash) = hash else {
+                // The row is not in the index: its database may not have
+                // synced in yet. Keep the marker for the next rescan.
+                left += 1;
+                continue;
+            };
+
+            let already_favorite = {
+                let favorites = self.favorites.lock().unwrap_or_else(|p| p.into_inner());
+                favorites.visible_has_hash(&hash)
+            };
+
+            if !already_favorite {
+                let Some(payload) = self.read_payload(&stem) else {
+                    // The bytes are not here yet (an unsynced `.bin` is the
+                    // usual reason). Keep the marker; a later rescan retries.
+                    left += 1;
+                    continue;
+                };
+                if let Err(err) = self.add_favorite(&stem, &payload) {
+                    log::warn(&format!(
+                        "legacy pin {stem} not migrated yet: {err}; keeping {}",
+                        pin_path.display()
+                    ));
+                    left += 1;
+                    continue;
+                }
+            }
+
+            remove_file(pin_path);
+            migrated += 1;
+            log::info(&format!("legacy pin {stem} migrated to favorites"));
         }
 
-        if pinned {
-            if let Err(err) = fs::write(&pin_path, []) {
-                log::error(&format!("pin {}: {err}", pin_path.display()));
-                return false;
-            }
-        } else {
-            remove_file(&pin_path);
-        }
-
-        self.index
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .set_pinned(stem, pinned);
-
-        log::info(&format!(
-            "{} {stem}",
-            if pinned { "pinned" } else { "unpinned" }
-        ));
-        true
+        (migrated, left)
     }
 
     // ---------------------------------------------------------------- favorites
@@ -1306,7 +1345,6 @@ impl Store {
             &record,
             db_path.clone(),
             stem.clone(),
-            false,
             &self.settings.machine_id,
             settings::current_year(),
         );
@@ -1453,7 +1491,9 @@ impl Store {
     ///
     /// Deliberately confined to this machine's directory: single-writer-per-
     /// directory is what makes the folder conflict free, and it is worth more
-    /// than reclaiming a retired machine's disk. Pinned clips are never eligible.
+    /// than reclaiming a retired machine's disk. Favorites are snapshots in
+    /// their own database, so retention never reaches them — that, not a
+    /// marker on the history row, is what "keep this one" means now.
     pub fn prune_old(&self) {
         let now = settings::now_ms();
         let days = |kind: ClipKind| self.settings.retention_days_for(kind);
@@ -1586,7 +1626,7 @@ impl Store {
     ///
     /// A tombstone is a request, and this is the only machine that can grant it: the
     /// row belongs to us and the folder it lives in is ours to write. The row, its
-    /// blob, its pin and the tombstone itself all go, so the clip is gone for real
+    /// blob and the tombstone itself all go, so the clip is gone for real
     /// rather than hidden.
     ///
     /// Deliberately not on the capture path or the window thread: it runs on the
@@ -1628,7 +1668,7 @@ impl Store {
             index
                 .visible_items()
                 .into_iter()
-                .filter(|item| item.has_blob && !item.pinned)
+                .filter(|item| item.has_blob)
                 .collect()
         };
 
@@ -1701,8 +1741,8 @@ impl Store {
     }
 
     /// Groups the visible clips by content hash and lists every copy except
-    /// the one each group keeps: the newest, plus any pinned copy — a pin is a
-    /// promise that this clip survives cleanup, and it does not get broken here.
+    /// the one each group keeps: the newest. A favorites snapshot of the same
+    /// content is a different database and is never listed here.
     ///
     /// Duplicates mostly come from two machines having captured the same content
     /// before sync could tell either one — and from a re-copy of a clip whose
@@ -1729,7 +1769,6 @@ impl Store {
         let mut scan = DupeScan {
             doomed: Vec::new(),
             groups: 0,
-            groups_with_pin: 0,
         };
 
         for members in groups.into_values() {
@@ -1738,22 +1777,9 @@ impl Store {
             }
 
             scan.groups += 1;
-            let mut kept_newest = false;
-            let mut pinned = false;
-            for member in members {
-                if member.pinned {
-                    pinned = true;
-                    continue;
-                }
-                if kept_newest {
-                    scan.doomed.push(member);
-                } else {
-                    kept_newest = true;
-                }
-            }
-            if pinned {
-                scan.groups_with_pin += 1;
-            }
+            // Members arrive newest first, so the first one is the keeper
+            // and every later copy is a duplicate.
+            scan.doomed.extend(members.into_iter().skip(1));
         }
 
         scan
@@ -2013,8 +2039,7 @@ impl Store {
     }
 
     /// Replaces one text clip's content in place: same stem, same timestamp,
-    /// same row — the entry keeps its place in the list, and the `.pin` beside
-    /// it keeps working because the file names never change.
+    /// same row — the entry keeps its place in the list.
     ///
     /// The hash is recomputed over the new content. That set is the capture
     /// path's "already stored" answer and has to stay truthful in both
@@ -2114,6 +2139,10 @@ impl Store {
 
     // -------------------------------------------------------------------- watch
 
+    /// One file changed under the sync root. A legacy `.pin` landing here is
+    /// deliberately not handled: migration needs both indexes settled, which
+    /// is the rescan's shape, and the periodic rescan is at most a minute
+    /// behind the watcher.
     pub fn on_path_changed(&self, path: &Path) {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
@@ -2139,13 +2168,6 @@ impl Store {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .touch();
-        } else if name.ends_with(PIN_SUFFIX) {
-            let stem = stem_of(path, PIN_SUFFIX);
-            let exists = path.exists();
-            self.index
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .set_pinned(&stem, exists);
         } else if name.ends_with(HIDDEN_SUFFIX) {
             let stem = stem_of(path, HIDDEN_SUFFIX);
             let exists = path.exists();
@@ -2196,12 +2218,6 @@ impl Store {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .touch();
-        } else if name.ends_with(PIN_SUFFIX) {
-            let stem = stem_of(path, PIN_SUFFIX);
-            self.index
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .set_pinned(&stem, false);
         } else if name.ends_with(HIDDEN_SUFFIX) {
             let stem = stem_of(path, HIDDEN_SUFFIX);
             self.index
@@ -2407,8 +2423,8 @@ fn bump_row(db_path: &Path, stem: &str, at: i64, app: &str, title: &str) -> Resu
 /// Leaves the tombstone for one clip: an empty `<stem>.del` beside it, in the folder
 /// of the database that holds the row.
 ///
-/// Same file and same reasoning as the pin marker — see `hidden_path_for` — and the
-/// same failure handling: a marker that cannot be written is logged and the clip
+/// The file `hidden_path_for` names, and the failure handling that goes with
+/// it: a marker that cannot be written is logged and the clip
 /// stays visible, because a delete nobody can see the record of is worse than one
 /// that did not happen.
 fn write_marker(item: &ClipItem) -> bool {
@@ -2427,8 +2443,8 @@ fn write_marker(item: &ClipItem) -> bool {
 }
 
 /// Deletes a batch of clips and returns the ones that really went: the rows of
-/// every database involved in one transaction each, then the blob, the pin and
-/// the tombstone beside each row that went.
+/// every database involved in one transaction each, then the blob and the
+/// tombstone beside each row that went.
 ///
 /// A batch rather than one call per clip because retention empties in bursts — one
 /// transaction per database instead of a commit per row, and one file open instead
@@ -2464,7 +2480,13 @@ fn delete_clips(items: &[ClipItem]) -> Vec<ClipItem> {
             remove_file(&item.blob_path);
         }
 
-        remove_file(&item.pin_path());
+        // A legacy pin marker beside a row being deleted goes with it: the
+        // clip is being removed on purpose, and a marker left behind would
+        // only wait forever for a row that is never coming back. (A pin that
+        // was never migrated because its payload had not synced yet is the
+        // one loss this accepts — migration runs on every rescan, so it had
+        // its chances before a delete could be asked for.)
+        remove_file(&legacy_pin_path(&item.db_path, &item.stem));
         // The tombstone has done its job the moment the row is gone, so it goes with
         // it — whether it was ours or another instance's request that this happen.
         remove_file(&item.hidden_path());
@@ -2672,25 +2694,12 @@ fn hash_of(kind: ClipKind, body: &[u8]) -> String {
     out
 }
 
-/// The `.pin` stems in one folder, read in a single pass. `None` when the folder
-/// cannot be listed, so the caller can fall back to asking about each row.
-fn pins_in(folder: &Path) -> Option<HashSet<String>> {
-    let entries = fs::read_dir(folder).ok()?;
-    let mut pins = HashSet::new();
-
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if let Some(stem) = name.strip_suffix(PIN_SUFFIX) {
-            if !stem.is_empty() {
-                pins.insert(stem.to_string());
-            }
-        }
-    }
-
-    Some(pins)
+/// Where a legacy `.pin` marker for this row would sit: beside its database,
+/// named by stem, the shape the removed pin feature wrote. Only the migration
+/// and the delete path name this file, and both only ever delete it.
+fn legacy_pin_path(db_path: &Path, stem: &str) -> PathBuf {
+    let folder = db_path.parent().unwrap_or(Path::new(""));
+    folder.join(format!("{stem}{LEGACY_PIN_SUFFIX}"))
 }
 
 fn stem_of(path: &Path, suffix: &str) -> String {
@@ -2816,7 +2825,6 @@ mod tests {
                 &row,
                 PathBuf::from(path),
                 "stem-1".to_string(),
-                false,
                 "local",
                 crate::settings::current_year(),
             )
@@ -2942,7 +2950,8 @@ mod tests {
 
     /// Retention is the only thing in the app that destroys data, and it is
     /// off by default, so its two halves get a test: the row goes, and what it
-    /// left beside the database goes with it.
+    /// left beside the database goes with it — blob, tombstone, and a legacy
+    /// `.pin` marker an older build may have left there.
     #[test]
     fn retention_deletes_the_row_not_the_database() {
         let dir = scratch("retention");
@@ -2959,7 +2968,6 @@ mod tests {
             &row,
             path.clone(),
             "stem-1".to_string(),
-            true,
             "3f9a2c81",
             crate::settings::current_year(),
         );
@@ -2991,7 +2999,6 @@ mod tests {
             &row,
             db.clone(),
             "stem-1".to_string(),
-            false,
             "mach1",
             crate::settings::current_year(),
         );
@@ -3037,7 +3044,7 @@ mod tests {
 
     /// A row built to order: the tests below need control over the timestamp,
     /// the machine, the kind and the hash, which the `record` helper above
-    /// pins to fixed values.
+    /// fixes to fixed values.
     fn clip_row(
         stem: &str,
         at: i64,
@@ -3097,7 +3104,7 @@ mod tests {
     const DAY: i64 = 24 * 60 * 60 * 1000;
 
     /// The `.bin` scan has to find exactly the heavy clips in range, leave
-    /// short text alone, honour pins, size up what deleting would free, and
+    /// short text alone, size up what deleting would free, and
     /// skip another instance's live month; the run then has to take the row
     /// and the file both. The two scopes get one check each.
     #[test]
@@ -3111,8 +3118,8 @@ mod tests {
             "mach1",
             &clip_row("s1", now - 2 * DAY, "mach1", "text", "h1", None),
         );
-        // An old heavy clip, pinned: the pin is the promise that keeps it.
-        let pinned = plant(
+        // The oldest heavy clip of the three in range.
+        plant(
             &dir,
             "mach1",
             &clip_row(
@@ -3124,7 +3131,6 @@ mod tests {
                 Some("s3.bin"),
             ),
         );
-        fs::write(pinned.with_file_name("s3.pin"), []).unwrap();
         let old_text = plant(
             &dir,
             "mach1",
@@ -3180,36 +3186,36 @@ mod tests {
                 .iter()
                 .map(|item| item.stem.as_str())
                 .collect::<Vec<_>>(),
-            vec!["s2", "s5"]
+            vec!["s2", "s5", "s3"]
         );
-        assert_eq!((by_time.images, by_time.overlong_texts), (1, 1));
-        assert_eq!(by_time.blob_bytes, 20); // two planted .bin files, 10 bytes each
+        assert_eq!((by_time.images, by_time.overlong_texts), (2, 1));
+        assert_eq!(by_time.blob_bytes, 30); // three planted .bin files, 10 bytes each
         assert_eq!(by_time.skipped_live_month, 0);
 
         let by_count = store.scan_bin_cleanup(BinScope::KeepNewest(0));
         // Everything, so the other instance's live month shows up as a skip.
         assert_eq!(by_count.skipped_live_month, 1);
-        assert_eq!(by_count.doomed.len(), 3);
+        assert_eq!(by_count.doomed.len(), 4);
 
         let keep_two = store.scan_bin_cleanup(BinScope::KeepNewest(2));
         // Newest first across machines: o1 and s4 fill the two kept slots, so
-        // the older two go — even though o1 itself cannot be deleted from here.
+        // the older three go — even though o1 itself cannot be deleted from here.
         assert_eq!(
             keep_two
                 .doomed
                 .iter()
                 .map(|item| item.stem.as_str())
                 .collect::<Vec<_>>(),
-            vec!["s2", "s5"]
+            vec!["s2", "s5", "s3"]
         );
 
         let removed = store.run_bin_cleanup(by_time.doomed);
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 3);
 
         // The doomed rows are physically gone from their month databases —
-        // which the pinned s3 may share with them (three 40-day-old clips can
-        // land in one month or straddle two, so the row count is whatever it
-        // is); what must hold is that the doomed stems are out.
+        // three 40-day-old clips can land in one month or straddle two, so
+        // the row count is whatever it is; what must hold is that the doomed
+        // stems are out.
         let left_of_text: Vec<String> = read_all(&old_text)
             .into_iter()
             .map(|row| row.stem)
@@ -3222,23 +3228,23 @@ mod tests {
         assert!(!left_of_image.contains(&"s5".to_string()));
         assert!(!old_text.with_file_name("s2.bin").exists());
         assert!(!old_image.with_file_name("s5.bin").exists());
-        // The pinned clip and everything out of scope are still listed; the
-        // pinned one comes first because that is how the list orders them.
+        // Everything out of scope is still listed, newest first — the list
+        // has no other order than time.
         let listed: Vec<String> = store
             .query(None, "", &ChipFilter::default(), 100)
             .into_iter()
             .map(|row| row.stem)
             .collect();
-        assert_eq!(listed, vec!["s3", "o1", "s4", "s1"]);
+        assert_eq!(listed, vec!["o1", "s4", "s1"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Duplicates keep the newest copy of each text, plus any pinned copy, and
-    /// a copy in another instance's live month goes out as a tombstone rather
-    /// than a deletion.
+    /// Duplicates keep only the newest copy of each text, and a copy in
+    /// another instance's live month goes out as a tombstone rather than a
+    /// deletion.
     #[test]
-    fn duplicate_cleanup_keeps_the_newest_and_honours_pins() {
+    fn duplicate_cleanup_keeps_only_the_newest() {
         let now = settings::now_ms();
         let (store, dir) = cleanup_store("dupscan");
 
@@ -3256,45 +3262,42 @@ mod tests {
         };
 
         // Five copies of one text. Index order (newest first) decides the kept
-        // one: t4. t0 is second, so it goes — but it lives in another
-        // instance's current month, so only a tombstone may name it. t2 is
-        // pinned and stays beside the newest. t3 and t1 are plain older copies.
+        // one: t4. The rest go — t0 and t2 live in another instance's current
+        // month, so only a tombstone may name them; t3 and t1 are ours.
         let own_db = plant_text("mach1", "t1", now - 3 * DAY);
-        let pinned = plant_text("other", "t2", now - 2 * DAY);
+        plant_text("other", "t2", now - 2 * DAY);
         plant_text("mach1", "t3", now - DAY);
         let live_other = plant_text("other", "t0", now - 2 * 3_600_000);
         plant_text("other", "t4", now - 3_600_000);
-        fs::write(pinned.with_file_name("t2.pin"), []).unwrap();
 
         store.rescan();
 
         let scan = store.scan_duplicates();
         assert_eq!(scan.groups, 1);
-        assert_eq!(scan.groups_with_pin, 1);
         assert_eq!(
             scan.doomed
                 .iter()
                 .map(|item| item.stem.as_str())
                 .collect::<Vec<_>>(),
-            vec!["t0", "t3", "t1"]
+            vec!["t0", "t3", "t2", "t1"]
         );
 
         let (deleted, tombstoned) = store.run_duplicate_cleanup(scan.doomed);
-        assert_eq!((deleted, tombstoned), (2, 1));
+        assert_eq!((deleted, tombstoned), (2, 2));
 
-        // The own rows are gone for real, the live-month row is marked only.
+        // The own rows are gone for real, the live-month rows are marked only.
         assert_eq!(read_all(&own_db).len(), 0);
         assert_eq!(read_all(&live_other).len(), 3);
         assert!(live_other.with_file_name("t0.del").exists());
+        assert!(live_other.with_file_name("t2.del").exists());
 
-        // The list shows the kept copies only — the pinned one first, because
-        // that is how the list orders them — and the tombstoned one is hidden.
+        // The list shows the one kept copy; the tombstoned ones are hidden.
         let listed: Vec<String> = store
             .query(None, "", &ChipFilter::default(), 100)
             .into_iter()
             .map(|row| row.stem)
             .collect();
-        assert_eq!(listed, vec!["t2", "t4"]);
+        assert_eq!(listed, vec!["t4"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3674,15 +3677,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The pin markers are read once for a folder instead of once per row, and the
-    /// tab strip only moves when the index does: both sit on the boot path, which
-    /// is what the popup asks after a rescan.
+    /// The tab strip only moves when the index does: it sits on the boot
+    /// path, which is what the popup asks after a rescan.
     #[test]
-    fn a_folder_is_read_once_for_its_pins_and_the_strip_only_moves_with_the_index() {
+    fn the_strip_only_moves_with_the_index() {
         let now = settings::now_ms();
-        let (store, dir) = cleanup_store("pin-scan");
+        let (store, dir) = cleanup_store("strip-generation");
 
-        let pinned = plant(
+        plant(
             &dir,
             "mach1",
             &clip_row("p1", now - DAY, "mach1", "text", "h1", None),
@@ -3692,21 +3694,8 @@ mod tests {
             "mach1",
             &clip_row("p2", now - 2 * DAY, "mach1", "text", "h2", None),
         );
-        fs::write(pinned.with_file_name("p1.pin"), []).unwrap();
 
         store.rescan();
-
-        let rows = store.query(None, "", &ChipFilter::default(), 10);
-        let pinned_row = rows
-            .iter()
-            .find(|row| row.stem == "p1")
-            .expect("the pinned row");
-        assert!(
-            pinned_row.pinned,
-            "the .pin beside the database must reach its row"
-        );
-        let plain = rows.iter().find(|row| row.stem == "p2").expect("the plain row");
-        assert!(!plain.pinned);
 
         // The strip is rebuilt once, then left alone while nothing changes.
         let (generation, tabs) = store.machines_since(None).expect("a first answer");
@@ -3723,6 +3712,82 @@ mod tests {
         let (next, tabs) = store.machines_since(Some(generation)).expect("a new answer");
         assert_ne!(next, generation);
         assert_eq!(tabs.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `.pin` an older build left behind becomes a favorite on the rescan
+    /// that finds it, and the marker goes. Three shapes have to hold: a plain
+    /// pinned clip is snapshotted, one already in favorites is not duplicated,
+    /// and one whose `.bin` has not synced down yet keeps its marker until a
+    /// later rescan can read the payload — deleting the marker early would
+    /// lose exactly what pinning promised to keep.
+    #[test]
+    fn legacy_pins_migrate_to_favorites_on_rescan() {
+        let now = settings::now_ms();
+        let (store, dir) = cleanup_store("pin-migration");
+
+        let first = plant(
+            &dir,
+            "mach1",
+            &clip_row("s1", now - DAY, "mach1", "text", "h1", None),
+        );
+        let second = plant(
+            &dir,
+            "mach1",
+            &clip_row("s2", now - 2 * DAY, "mach1", "text", "h2", None),
+        );
+        // An image whose blob never arrived: the row is here, the bytes are
+        // not, so its payload cannot be read yet.
+        let image = plant(
+            &dir,
+            "mach1",
+            &clip_row("img1", now - 3 * DAY, "mach1", "image", "h3", Some("img1.bin")),
+        );
+        fs::remove_file(image.with_file_name("img1.bin")).unwrap();
+
+        store.rescan();
+
+        // s2 is favorited by hand first, so its pin has nothing to add.
+        let payload = store.read_payload("s2").expect("history payload");
+        store.add_favorite("s2", &payload).unwrap();
+        assert_eq!(store.query_favorites("", &ChipFilter::default(), 10).len(), 1);
+
+        // The markers an older build would have left beside all three.
+        fs::write(first.with_file_name("s1.pin"), []).unwrap();
+        fs::write(second.with_file_name("s2.pin"), []).unwrap();
+        fs::write(image.with_file_name("img1.pin"), []).unwrap();
+
+        store.rescan();
+
+        // s1 joined s2 in favorites — one snapshot each, no duplicate of s2 —
+        // and both markers are gone. The image keeps its marker: no payload,
+        // no migration, no deletion.
+        let favorites = store.query_favorites("", &ChipFilter::default(), 10);
+        assert_eq!(favorites.len(), 2);
+        assert!(!first.with_file_name("s1.pin").exists());
+        assert!(!second.with_file_name("s2.pin").exists());
+        assert!(image.with_file_name("img1.pin").exists());
+        // The migrated row's star is lit in history, like any favorite.
+        let history = store.query(None, "", &ChipFilter::default(), 10);
+        assert!(
+            history
+                .iter()
+                .find(|row| row.stem == "s1")
+                .expect("the migrated row")
+                .favorited
+        );
+
+        // A second rescan with nothing new to migrate changes nothing.
+        store.rescan();
+        assert_eq!(store.query_favorites("", &ChipFilter::default(), 10).len(), 2);
+        assert!(image.with_file_name("img1.pin").exists());
+
+        // Once the blob syncs down, the next rescan finishes the job.
+        fs::write(image.with_file_name("img1.bin"), b"blob-bytes").unwrap();
+        store.rescan();
+        assert_eq!(store.query_favorites("", &ChipFilter::default(), 10).len(), 3);
+        assert!(!image.with_file_name("img1.pin").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

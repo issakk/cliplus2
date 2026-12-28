@@ -287,9 +287,9 @@ pub const MACHINE_NAME_FILE: &str = "name.txt";
 
 /// `<sync root>/<machine id>/name.txt`: the name a machine gave itself.
 ///
-/// A sidecar in the machine's own folder, for the same reason `.pin` is one:
-/// only the machine that owns the folder writes it, so the name travels with
-/// the sync folder without a second writer (or a conflict) ever existing.
+/// A sidecar in the machine's own folder: only the machine that owns the
+/// folder writes it, so the name travels with the sync folder without a
+/// second writer (or a conflict) ever existing.
 pub fn machine_name_path(sync_root: &Path, machine_id: &str) -> PathBuf {
     sync_root.join(machine_id).join(MACHINE_NAME_FILE)
 }

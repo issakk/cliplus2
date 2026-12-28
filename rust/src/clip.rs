@@ -98,7 +98,7 @@ pub struct ClipContext {
 /// One clip: what was copied, when, by which machine, and out of which window.
 #[derive(Clone, Debug)]
 pub struct ClipRecord {
-    /// Row key, and the stem of the `.bin` and `.pin` siblings.
+    /// Row key, and the stem of the `.bin` sibling.
     pub id: String,
     pub at: i64,
     pub machine: String,

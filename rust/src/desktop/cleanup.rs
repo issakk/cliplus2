@@ -110,7 +110,7 @@ impl Desktop {
                     });
                 }
                 ui.row().w_fill().gap(theme.spacing).children(|ui| {
-                    ui.text("删除不可恢复；固定条目永远保留。")
+                    ui.text("删除不可恢复；收藏快照不在清理范围内，永远保留。")
                         .text_sm()
                         .muted()
                         .truncate();
@@ -217,7 +217,7 @@ impl Desktop {
         let number_width = (theme.font_size * 7.0 + theme.spacing * 4.0).max(120.0);
         ui.heading("清理 .bin 大条目");
         ui.text(
-            "只删带 .bin 的条目——图片和超长文本，整条删除，短文本和文件列表不受影响。固定的条目永远保留；别机当月的条目删不了，会跳过。",
+            "只删带 .bin 的条目——图片和超长文本，整条删除，短文本和文件列表不受影响。收藏快照不在清理范围内；别机当月的条目删不了，会跳过。",
         )
         .text_sm()
         .muted();
@@ -267,7 +267,7 @@ impl Desktop {
         let theme = ui.theme();
         ui.heading("清理重复内容");
         ui.text(
-            "同一段内容存了多份时（两台机器都复制过最常见；文本和图片都算，图片按字节相同），每组保留最新一份，固定的副本也保留，其余删除。",
+            "同一段内容存了多份时（两台机器都复制过最常见；文本和图片都算，图片按字节相同），每组只保留最新一份，其余删除。收藏快照不在清理范围内。",
         )
         .text_sm()
         .muted();
@@ -361,7 +361,7 @@ impl Desktop {
                     scan.skipped_live_month
                 ));
             }
-            text.push_str("\n\n整条删除、不可恢复；固定的条目不受影响。确定清理？");
+            text.push_str("\n\n整条删除、不可恢复；收藏快照不受影响。确定清理？");
             text
         };
 
@@ -425,17 +425,10 @@ impl Desktop {
             };
 
             let mut text = format!(
-                "发现 {} 组重复内容，将删除 {} 条：每组保留最新一份",
+                "发现 {} 组重复内容，将删除 {} 条：每组只保留最新一份。",
                 scan.groups,
                 scan.doomed.len()
             );
-            if scan.groups_with_pin > 0 {
-                text.push_str(&format!(
-                    "，其中 {} 组的固定副本也保留",
-                    scan.groups_with_pin
-                ));
-            }
-            text.push('。');
             text.push_str("\n\n确定清理？");
             text
         };

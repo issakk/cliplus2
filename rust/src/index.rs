@@ -21,8 +21,8 @@ pub struct ClipItem {
     pub machine: String,
     pub kind: ClipKind,
     pub hash: String,
-    /// The database this entry lives in. Its folder is where the `.bin` and
-    /// `.pin` siblings go.
+    /// The database this entry lives in. Its folder is where the `.bin`
+    /// sibling goes.
     pub db_path: PathBuf,
     /// Full text, or the retained prefix when `has_blob` is set.
     pub text: String,
@@ -31,7 +31,6 @@ pub struct ClipItem {
     pinyin: Option<Box<str>>,
     pub has_blob: bool,
     pub blob_path: PathBuf,
-    pub pinned: bool,
     /// Precomputed once at index time so a keystroke never formats anything.
     preview: String,
     meta: String,
@@ -51,7 +50,6 @@ pub struct ClipSummary {
     pub stem: String,
     pub preview: String,
     pub meta: String,
-    pub pinned: bool,
     /// Whether the same content is in the favorites collection (matched by
     /// content hash, so a copy saved from this row lights the star here too).
     pub favorited: bool,
@@ -74,7 +72,6 @@ impl ClipItem {
         record: &ClipRecord,
         db_path: PathBuf,
         stem: String,
-        pinned: bool,
         local_machine: &str,
         now_year: u16,
     ) -> ClipItem {
@@ -102,7 +99,6 @@ impl ClipItem {
             pinyin,
             has_blob,
             blob_path,
-            pinned,
             preview,
             meta: line.text(),
             when: line.when,
@@ -110,10 +106,6 @@ impl ClipItem {
             app: line.app,
             title: line.title,
         }
-    }
-
-    pub fn pin_path(&self) -> PathBuf {
-        pin_path_for(&self.db_path, &self.stem)
     }
 
     /// The source window fields, kept private so the painted meta line and the
@@ -141,7 +133,6 @@ impl ClipItem {
             stem: self.stem.clone(),
             preview: self.preview.clone(),
             meta: self.meta.clone(),
-            pinned: self.pinned,
             favorited,
             has_blob: self.has_blob,
             kind: self.kind,
@@ -151,16 +142,9 @@ impl ClipItem {
     }
 }
 
-/// `<stem>.pin`, in the database's own folder. Pinning adds a sibling marker
-/// rather than rewriting the row, so it costs nothing and cannot conflict.
-pub fn pin_path_for(db_path: &std::path::Path, stem: &str) -> PathBuf {
-    let folder = db_path.parent().unwrap_or(std::path::Path::new(""));
-    folder.join(format!("{stem}{}", crate::store::PIN_SUFFIX))
-}
-
-/// `<stem>.del`, in the database's own folder: a tombstone. Same shape and the same
-/// reasoning as the pin marker — an empty file has identical content on every
-/// machine, so two machines leaving one cannot be seen as a conflict.
+/// `<stem>.del`, in the database's own folder: a tombstone — an empty file has
+/// identical content on every machine, so two machines leaving one cannot be
+/// seen as a conflict.
 ///
 /// It is a *request* as much as a record: the row it names is still there, and only
 /// the machine that owns it may take it out. Until that machine does, this file is
@@ -184,7 +168,7 @@ pub struct Index {
     /// Bumped by every change a reader could see.
     ///
     /// The popup rebuilds its tab strip only when this moved: the strip cannot
-    /// change unless a clip arrived, a database was loaded, or a pin or tombstone
+    /// change unless a clip arrived, a database was loaded, or a tombstone
     /// landed, and walking the whole index for it on every keystroke was a second
     /// pass beside the query itself.
     generation: u64,
@@ -450,36 +434,6 @@ impl Index {
         }
     }
 
-    pub fn set_pinned(&mut self, stem: &str, pinned: bool) -> bool {
-        match self.items.iter_mut().find(|item| item.stem == stem) {
-            Some(item) => {
-                if item.pinned != pinned {
-                    item.pinned = pinned;
-                    self.generation += 1;
-                }
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Re-applies the authoritative pin set gathered by a full folder walk.
-    pub fn apply_pin_state(&mut self, pinned: &HashSet<String>) {
-        let mut changed = false;
-
-        for item in &mut self.items {
-            let next = pinned.contains(&item.stem);
-            if item.pinned != next {
-                item.pinned = next;
-                changed = true;
-            }
-        }
-
-        if changed {
-            self.generation += 1;
-        }
-    }
-
     /// Re-applies the authoritative hidden set gathered by a full folder walk.
     ///
     /// Replaced rather than merged: the walk saw every marker in the folder, so a
@@ -523,14 +477,13 @@ impl Index {
     }
 
     /// Clips another instance has tombstoned here: ours to take out for real, because
-    /// this is the only machine allowed to write them. Pinned ones are left alone — a
-    /// pin is a promise that this clip survives cleanup, made by whoever pinned it,
-    /// and a tombstone does not get to break it.
+    /// this is the only machine allowed to write them. A favorite snapshot of the
+    /// same content lives in its own database and is not touched by this.
     pub fn hidden_clips(&self, local_machine: &str) -> Vec<ClipItem> {
         self.items
             .iter()
             .filter(|item| {
-                item.machine == local_machine && !item.pinned && self.hidden.contains(&item.stem)
+                item.machine == local_machine && self.hidden.contains(&item.stem)
             })
             .cloned()
             .collect()
@@ -558,7 +511,7 @@ impl Index {
         out
     }
 
-    /// Clips eligible for retention: this machine's own, not pinned, and older
+    /// Clips eligible for retention: this machine's own, and older
     /// than the cutoff their kind gets. `cutoff_ms` answers `None` for a kind
     /// whose retention is off, so one walk applies the three policies without
     /// three scans of the index.
@@ -570,8 +523,7 @@ impl Index {
         self.items
             .iter()
             .filter(|item| {
-                !item.pinned
-                    && item.machine == local_machine
+                item.machine == local_machine
                     && cutoff_ms(item.kind).is_some_and(|cutoff| item.at < cutoff)
             })
             .cloned()
@@ -630,22 +582,17 @@ impl Index {
             .any(|item| item.hash == hash && !self.hidden.contains(&item.stem))
     }
 
-    /// Pinned rows first, then newest first. One pass over the items rather than
-    /// a pinned pass followed by a rest pass: with a needle that matches little
-    /// or nothing the whole index is walked, and that walk happens on the popup's
-    /// window thread once per keystroke, so the constant factor is worth keeping
-    /// down.
-    ///
-    /// `rest` is capped at `limit` even though its final need (`limit` minus the
-    /// pinned count) is not known until the walk ends; the tail is cut below, and
-    /// the extra rows it may hold are exactly the ones a second pass would have
-    /// collected anyway, in the same order.
+    /// Newest first — the index order itself, so the walk stops at `limit`
+    /// matches instead of reading the whole history on every keystroke. With a
+    /// needle that matches little or nothing the whole index is still walked,
+    /// and that walk happens on the popup's window thread, so the constant
+    /// factor is worth keeping down.
     ///
     /// `needle` is the search box, split into terms: every one of them has to match,
     /// and a term without a `field:` prefix reads the clip's own text — plus the
     /// source fields the scope boxes add. `chips` also carries the two menu filters,
-    /// which constrain every row the same way the machine tab does, pinned ones
-    /// included — a filter is a filter.
+    /// which constrain every row the same way the machine tab does — a filter is
+    /// a filter.
     pub fn query(
         &self,
         machine: Option<&str>,
@@ -678,9 +625,12 @@ impl Index {
         limit: usize,
         favorite_hashes: Option<&HashSet<String>>,
     ) -> Vec<ClipSummary> {
+        if limit == 0 {
+            return Vec::new();
+        }
+
         let terms = needle.map(parse_query).unwrap_or_default();
-        let mut pinned: Vec<ClipSummary> = Vec::new();
-        let mut rest: Vec<ClipSummary> = Vec::new();
+        let mut out: Vec<ClipSummary> = Vec::new();
 
         for item in &self.items {
             // Tombstoned clips are not here for the user, whichever tab is open.
@@ -714,20 +664,14 @@ impl Index {
             };
 
             let favorited = favorite_hashes.is_some_and(|set| set.contains(&item.hash));
-            if item.pinned {
-                pinned.push(item.summary(preview_hits, meta_hits, favorited));
-                // The pinned half is full and nothing unpinned can come before
-                // it: the answer is complete even though the walk is not.
-                if pinned.len() >= limit {
-                    return pinned;
-                }
-            } else if pinned.len() + rest.len() < limit {
-                rest.push(item.summary(preview_hits, meta_hits, favorited));
+            out.push(item.summary(preview_hits, meta_hits, favorited));
+            // Index order is the answer's order, so a full page is the whole
+            // answer even though the walk is not done.
+            if out.len() >= limit {
+                break;
             }
         }
 
-        let mut out = pinned;
-        out.extend(rest.into_iter().take(limit.saturating_sub(out.len())));
         out
     }
 }
@@ -1181,7 +1125,6 @@ mod tests {
             &record,
             PathBuf::from("C:/sync/clips.db"),
             stem.to_string(),
-            false,
             "local",
             crate::settings::current_year(),
         )
@@ -1216,7 +1159,6 @@ mod tests {
             &record,
             PathBuf::from("C:/sync/clips.db"),
             stem.to_string(),
-            false,
             "local",
             crate::settings::current_year(),
         )
@@ -1407,12 +1349,10 @@ mod tests {
         assert_eq!(visible(&index), vec!["a", "c"]);
         assert!(!index.has_hash("hash-b"));
 
-        // The machine that owns the row works from here, and it leaves a pinned clip
-        // alone: a pin is a promise that this clip survives cleanup.
+        // The machine that owns the row works from here: its own tombstoned
+        // rows are the ones it may take out for real.
         assert_eq!(index.hidden_clips("local").len(), 1);
-        index.set_pinned("b", true);
-        assert!(index.hidden_clips("local").is_empty());
-        index.set_pinned("b", false);
+        assert!(index.hidden_clips("other").is_empty());
 
         // A marker somebody removed by hand is a clip that comes back.
         assert!(index.set_hidden("b", false));
@@ -1723,7 +1663,7 @@ mod tests {
     }
 
     /// `forget_db` is the inverse of `retain_dbs`: one path names what goes,
-    /// every other database stays. Pinned here because delegating it to
+    /// every other database stays. Held down here because delegating it to
     /// `retain_dbs` once inverted exactly that — each reload then wiped all
     /// the *other* databases out of the index, and the store tests caught it.
     #[test]
@@ -1747,7 +1687,6 @@ mod tests {
             &record,
             PathBuf::from("C:/sync/other.db"),
             "z".to_string(),
-            false,
             "local",
             crate::settings::current_year(),
         ));
@@ -1843,14 +1782,9 @@ mod tests {
         assert!(!index.insert(item("a", "mach1", 10)));
         assert_eq!(index.generation(), loaded);
 
-        // The same pin state is not a change; the other one is.
-        assert!(index.set_pinned("a", false));
-        assert_eq!(index.generation(), loaded);
-        assert!(index.set_pinned("a", true));
-        assert_ne!(index.generation(), loaded);
-
-        // A hidden set that did not move is not one either.
+        // A hidden set that did not move is not a change either.
         let shown = index.generation();
+        assert_eq!(shown, loaded);
         index.apply_hidden_state(&HashSet::from(["a".to_string()]));
         assert_ne!(index.generation(), shown);
         let tombstoned = index.generation();
