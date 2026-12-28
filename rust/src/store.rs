@@ -3186,7 +3186,7 @@ mod tests {
                 .iter()
                 .map(|item| item.stem.as_str())
                 .collect::<Vec<_>>(),
-            vec!["s2", "s5", "s3"]
+            vec!["s2", "s3", "s5"]
         );
         assert_eq!((by_time.images, by_time.overlong_texts), (2, 1));
         assert_eq!(by_time.blob_bytes, 30); // three planted .bin files, 10 bytes each
@@ -3206,7 +3206,7 @@ mod tests {
                 .iter()
                 .map(|item| item.stem.as_str())
                 .collect::<Vec<_>>(),
-            vec!["s2", "s5", "s3"]
+            vec!["s2", "s3", "s5"]
         );
 
         let removed = store.run_bin_cleanup(by_time.doomed);
