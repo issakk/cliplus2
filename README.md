@@ -50,13 +50,18 @@ git add -A && git commit -m "..." && git push
 
 `rust.yml` 跑 `windows-latest` → `cargo test` → `cargo build --release`，产出 `rust/target/release/ClipPlus.exe` 上传为 artifact。单文件、静态 CRT、SQLite 静态链接进去，不需要任何运行时。想在本机跑也一样：`cargo test` 就行。
 
-同一个 exe 还会挂到 [latest release](https://github.com/issakk/cliplus2/releases/latest) 上，所以下载地址是固定的、不用点进 run 页面：**https://github.com/issakk/cliplus2/releases/latest/download/ClipPlus.exe** （每次 push 到 main 都重新发布一次；artifact 也还在，30 天过期）。
+发版分正式版和预览版两条道，互不冒充：
+
+- **正式版**是版本化的：推一个 `vX.Y.Z` tag，CI 校验 tag 与 `rust/Cargo.toml` 的 `version` 一致（不一致直接失败），然后把 exe 和它的 SHA256 校验文件（`ClipPlus.exe.sha256`）发成正式 release，并标为 GitHub 的 `latest`。所以正式版下载地址是固定的、不用点进 run 页面：**https://github.com/issakk/cliplus2/releases/latest/download/ClipPlus.exe**。应用内的更新提示读的也是这个 release 的 tag，跟 exe 自己的版本比大小——这正是它必须是真版本号、不能是滚动 tag 的原因。
+- **预览版**是分支构建：push 到 main / cpui 会把 exe 发成 prerelease（tag 分别是 `main-latest` / `cpui-latest`，地址形如 `https://github.com/issakk/cliplus2/releases/download/cpui-latest/ClipPlus.exe`），每次 push 刷新，但永远不占用 `latest`。artifact 也还在，30 天过期。
+
+发一个正式版的流程：把 `rust/Cargo.toml` 和 `rust/Cargo.lock` 里 clipplus 的版本改成新版本号 → commit 并 push → `git tag vX.Y.Z && git push origin vX.Y.Z`。剩下的 CI 全包。
 
 编译错误会直接以 check-run annotations 的形式挂在 commit 上，不用去下载 workflow 日志。
 
 ## 运行
 
-1. 下载 [`ClipPlus.exe`](https://github.com/issakk/cliplus2/releases/latest/download/ClipPlus.exe)（固定地址，每次 push 到 main 会刷新），双击运行，托盘出现图标。
+1. 下载正式版 [`ClipPlus.exe`](https://github.com/issakk/cliplus2/releases/latest/download/ClipPlus.exe)（固定地址，永远指向最新正式版；想试未发布的分支构建，见上面「构建」里的预览版地址），双击运行，托盘出现图标。
 2. 按 `Win+Alt+V` 打开历史，输入即过滤，`↑↓` 选择（鼠标停在搜索框上滚轮也能翻列表，PageUp/PageDown 按实际可见行数翻页），`Enter` 粘贴回原窗口，`Esc` 取消。粘贴目标是**按下热键那一刻键盘焦点所在的窗口**——Listary/Quicker 这类只持焦点不抢前台的启动器后面也能贴对地方；终端（conhost / Windows Terminal / PuTTY / mintty）发的是 `Shift+Insert` 而不是 `Ctrl+V`；目标以管理员运行而 ClipPlus 没有时，**检测到就直接不注入**（日志写明原因），不会把按键发进去凭空丢失。弹窗**倒过来读**：搜索框在最下面，列表往上排到更旧的记录，所以搜索框上面那一行就是你刚复制的东西。打开时弹窗会主动抢到前台（否则收不到按键），**点别处失去焦点就自动收起**（编辑器或帮助/删除确认开着时除外，免得把正在做的事一起关掉）。
 3. `Ctrl+C` 把选中的放回剪贴板但**不粘贴**（不切窗口、不注入按键，复制成功就和 `Enter` 一样把弹窗收起；写剪贴板失败则留在原地），`Ctrl+Tab` 在 tab 之间切换（全部 / 收藏 / 各机器），**焦点在列表里**时 `Del` 删除选中的记录（历史 tab 会先问一次；收藏 tab 直接移出收藏；焦点在搜索框里时 `Del` 是删字）。**每行最右边有星标按钮**：历史 tab 里点一下把这条内容存进收藏快照，再点取消；收藏 tab 里点一下移出收藏。**右键任意一行**就是操作菜单：历史 tab 是粘贴 / 复制 / 编辑 / 收藏 / 删除 / 全选，收藏 tab 是粘贴 / 复制 / 移出收藏 / 全选，每一行后面跟着它的快捷键。
    - **编辑**（`Ctrl+E`）：改这条记录的文字内容。只对**文本**记录开放（图片没有字可改、文件列表不该手改路径）；别的机器**当月**还在写的记录也置灰——那个库归那台机器写，要改回那台机器上去改。编辑窗口里 `Ctrl+Enter` 保存、`Esc` 取消。保存是**原地改**：行还在原来的位置、时间戳不动，改动跟着同步目录传到每台机器。内容哈希会重算：改完之后再复制改后的文本不会重复入库，复制**原文**则会作为新记录进来。长短内容按老规矩走——改短了 `.bin` 附件一并删掉，改长了照旧前 512 字可搜、全文进 `.bin`。
@@ -170,7 +175,7 @@ git add -A && git commit -m "..." && git push
 
 ## 自动更新提示
 
-启动 20 秒后查一次 GitHub 的 latest release（`api.github.com`，WinHTTP，5 秒超时），之后每 24 小时一次。发现的版本比当前 exe 新时，托盘弹一次气泡，菜单顶上多一条「新版本 vX — 打开下载页」；点它用默认浏览器打开 release 页面。
+启动 20 秒后查一次 GitHub 的 latest release（`api.github.com`，WinHTTP，5 秒超时），之后每 24 小时一次。latest 永远是最新正式版、tag 是 `vX.Y.Z` 形式的真版本号；发现它比当前 exe 的版本新时，托盘弹一次气泡，菜单顶上多一条「新版本 X — 打开下载页」；点它用默认浏览器打开 release 页面。预览版构建查的也是正式版，所以预览版用户只会在下一个正式版发布时收到提示。
 
 **只提示，不自动替换 exe。** 图省事在进程运行时换掉自己的文件，失败起来只在别人机器上出现；下载和替换仍然是手动的。检查失败（断网、GitHub 限流）只写日志，不弹任何东西，也不影响其它功能。
 

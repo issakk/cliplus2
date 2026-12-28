@@ -24,7 +24,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 
 **不要本地编译。** 不在本机跑 `cargo build` / `cargo check` / `cargo test`，也不要本地启动 exe 去看界面。
 
-**做完就推。** 改动完成、本地自查通过后，标准收尾就是 commit + push 到 main——不要把改动留在本地攒着。push 即触发 CI：它跑 `cargo test` + `cargo build --release`，把 rustc 诊断挂成 check annotation，上传 `ClipPlus-win-x64` artifact，**push 到 main 绿了会自动把 exe 发布到 `latest` release**——固定下载地址 `https://github.com/issakk/cliplus2/releases/latest/download/ClipPlus.exe`，未登录也能下（artifact 要点进 run 页面且需登录）。要 exe 就从 release 下。
+**做完就推。** 改动完成、本地自查通过后，标准收尾就是 commit + push 到 main——不要把改动留在本地攒着。push 即触发 CI：它跑 `cargo test` + `cargo build --release`，把 rustc 诊断挂成 check annotation，上传 `ClipPlus-win-x64` artifact，**push 到 main/cpui 绿了会自动把 exe 发布成预览 prerelease**（tag `main-latest` / `cpui-latest`，地址形如 `https://github.com/issakk/cliplus2/releases/download/cpui-latest/ClipPlus.exe`，未登录也能下；artifact 要点进 run 页面且需登录）。`latest` 只属于版本化正式版：改 `rust/Cargo.toml` + `Cargo.lock` 的版本号、commit 后推 `vX.Y.Z` tag，CI 校验 tag 与版本一致后发布正式 release。要 exe 就从对应的 release 下。
 
 推完用 `gh run watch <run-id> --exit-status`（或 `gh run list` 找到 run）盯到结束：**CI 绿了才算做完**；红了就修，修完再推，同样盯到绿。
 
